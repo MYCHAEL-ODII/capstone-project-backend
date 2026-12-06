@@ -74,6 +74,10 @@ router.post('/google', ah(async (req, res) => {
   let { rows } = await db.query('SELECT * FROM users WHERE google_id=$1 OR email=$2', [g.sub, g.email]);
   let user = rows[0];
   let isNew = false;
+  const requestedRole = String(role || '').trim().toUpperCase();
+
+  if (user && ['HOUSEHOLD', 'ESTATE'].includes(requestedRole) && user.role !== requestedRole)
+    throw new HttpError(403, 'This email is already registered under another role—please use a different email.');
 
   if (!user) {
     if (!['HOUSEHOLD', 'ESTATE', 'COLLECTOR'].includes(role))
@@ -128,6 +132,7 @@ router.post('/signup', ah(async (req, res) => {
 router.post('/login', ah(async (req, res) => {
   const identifier = String(req.body.email || req.body.identity || '').trim();
   const password = String(req.body.password || '');
+  const expectedRole = String(req.body.expected_role || '').trim().toUpperCase();
   if (!identifier || !password) throw new HttpError(400, 'email and password are required');
 
   const email = identifier.toLowerCase();
@@ -139,6 +144,9 @@ router.post('/login', ah(async (req, res) => {
   const user = rows[0];
   if (!user?.password_hash || !(await verifyPassword(password, user.password_hash)))
     throw new HttpError(401, 'Email/phone or password is incorrect');
+
+  if (['HOUSEHOLD', 'ESTATE'].includes(expectedRole) && user.role !== expectedRole)
+    throw new HttpError(403, 'This email is already registered under another role—please use a different email.');
 
   res.json({ token: issueToken(user), user: publicUser(user), is_new_user: false });
 }));

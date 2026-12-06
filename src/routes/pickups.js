@@ -29,8 +29,10 @@ router.get('/dashboard', ah(async (req, res) => {
     next_pickup: next.rows[0] || null,
     rates: rates.rows,
         currency: CURRENCY,
-    wallet_balance: user.rows[0].wallet_balance,
+    wallet_balance: Number(user.rows[0].wallet_balance || 0),
     wallet_balance_formatted: formatNaira(user.rows[0].wallet_balance),
+    // Rewards use a 1 point = ₦1 conversion for the current wallet-backed balance.
+    points_balance: Number(user.rows[0].wallet_balance || 0),
     is_paused: user.rows[0].is_paused,
     history: history.rows,
     notifications: notes.rows,

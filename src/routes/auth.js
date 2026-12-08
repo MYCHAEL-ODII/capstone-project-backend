@@ -145,19 +145,33 @@ router.post('/login', ah(async (req, res) => {
   if (!user?.password_hash || !(await verifyPassword(password, user.password_hash)))
     throw new HttpError(401, 'Email/phone or password is incorrect');
 
-  if (['HOUSEHOLD', 'ESTATE'].includes(expectedRole) && user.role !== expectedRole)
+  if (expectedRole && user.role !== expectedRole)
     throw new HttpError(403, 'This email is already registered under another role—please use a different email.');
 
   res.json({ token: issueToken(user), user: publicUser(user), is_new_user: false });
 }));
 
-// POST /auth/otp/verify  (Collector) - mock OTP is always 123456
+// PATCH /auth/password (Authenticated) - change the current account password
+router.patch('/password', authenticate, ah(async (req, res) => {
+  const currentPassword = String(req.body.current_password || '');
+  const newPassword = String(req.body.new_password || '');
+  if (newPassword.length < 8 || newPassword.length > 128)
+    throw new HttpError(400, 'New password must be between 8 and 128 characters');
+  if (currentPassword === newPassword)
+    throw new HttpError(400, 'Choose a new password that is different from your current password');
+
+  const { rows } = await db.query('SELECT password_hash FROM users WHERE id=$1', [req.user.id]);
+  if (!rows[0]?.password_hash || !(await verifyPassword(currentPassword, rows[0].password_hash)))
+    throw new HttpError(401, 'Current password is incorrect');
+
+  const passwordHash = await hashPassword(newPassword);
+  await db.query('UPDATE users SET password_hash=$1 WHERE id=$2', [passwordHash, req.user.id]);
+  res.json({ password_changed: true });
+}));
+
+// POST /auth/otp/verify (Collector) - remains unavailable until an SMS provider is configured
 router.post('/otp/verify', authenticate, requireRole('COLLECTOR'), ah(async (req, res) => {
-  const { phone, otp } = req.body;
-  if (!phone) throw new HttpError(400, 'phone is required');
-  if (otp !== '123456') throw new HttpError(400, 'Invalid OTP');
-  await db.query('UPDATE users SET phone=$1, phone_verified=true WHERE id=$2', [phone, req.user.id]);
-  res.json({ phone_verified: true });
+  throw new HttpError(503, 'Phone verification is unavailable until an SMS provider is configured');
 }));
 
 module.exports = router;

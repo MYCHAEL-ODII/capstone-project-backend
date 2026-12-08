@@ -19,7 +19,7 @@ const safeUser = (user) => {
 // Read the signed image URL for the currently authenticated account.
 router.get('/profile', authenticate, ah(async (req, res) => {
   const { rows } = await db.query(
-    'SELECT id, role, full_name, email, phone, address, avatar_path FROM users WHERE id=$1',
+    'SELECT id, role, full_name, email, phone, address, is_paused, password_hash IS NOT NULL AS has_password, avatar_path FROM users WHERE id=$1',
     [req.user.id]
   );
   const user = rows[0];

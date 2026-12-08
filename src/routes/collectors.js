@@ -6,6 +6,22 @@ const { scheduleNext } = require('../services/scheduling');
 
 router.use(authenticate, requireRole('COLLECTOR'));
 
+// GET /collectors/profile - current collector verification state
+router.get('/collectors/profile', ah(async (req, res) => {
+  const { rows } = await db.query(
+    `SELECT u.phone_verified, c.kyc_status, c.badge_id
+       FROM users u LEFT JOIN collector_profiles c ON c.user_id=u.id
+      WHERE u.id=$1`,
+    [req.user.id]
+  );
+  if (!rows[0]) throw new HttpError(404, 'Collector account not found');
+  res.json({
+    phone_verified: Boolean(rows[0].phone_verified),
+    kyc_status: rows[0].kyc_status || 'NOT_SUBMITTED',
+    badge_id: rows[0].badge_id || null
+  });
+}));
+
 // POST /collectors/kyc  (FR-01)
 router.post('/collectors/kyc', ah(async (req, res) => {
   const b = req.body;
@@ -32,7 +48,7 @@ router.get('/collector/map-pins', requireApprovedCollector, ah(async (req, res) 
   const date = req.query.date || null;
   if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new HttpError(400, 'date must look like 2026-11-28');
   const { rows } = await db.query(
-    `SELECT p.id AS pickup_id, u.lat, u.lng, u.address, p.scheduled_date, p.status, p.materials
+    `SELECT p.id AS pickup_id, u.lat, u.lng, u.address, p.scheduled_date, p.status, p.materials, p.load_photo_url
      FROM pickups p JOIN users u ON u.id = p.user_id
      WHERE p.status IN ('SCHEDULED','EN_ROUTE','ARRIVED')
        AND (p.collector_id IS NULL OR p.collector_id=$1)

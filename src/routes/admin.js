@@ -9,7 +9,7 @@ router.use(authenticate, requireRole('ADMIN'));
 
 function verificationSchemaError(error, action) {
   if (['42703', '42P01'].includes(error?.code)) {
-    return new HttpError(503, `Collector ${action} is unavailable because its database setup is incomplete. Apply the collector KYC and badge-sequence migrations, then retry.`);
+    return new HttpError(503, `Collector ${action} is unavailable because its database setup is incomplete. Apply the collector KYC, badge-sequence, and verification-history migrations, then retry.`);
   }
   return error;
 }
@@ -38,11 +38,15 @@ router.get('/collectors/pending', ah(async (req, res) => {
   let rows;
   try {
     ({ rows } = await db.query(
-      `SELECT u.id, u.full_name, u.email, u.phone, u.phone_verified, u.address, c.nin_number, c.id_doc_type, c.id_doc_url,
+      `SELECT u.id, u.full_name, u.email, u.phone, u.phone_verified, u.address,
+              COALESCE(c.kyc_status, 'NOT_SUBMITTED') AS kyc_status,
+              c.nin_number, c.id_doc_type, c.id_doc_url,
               c.live_selfie_url, c.vehicle_plate_number, c.vehicle_photo_path,
               c.guarantor_name, c.guarantor_phone, c.guarantor_relationship
-       FROM collector_profiles c JOIN users u ON u.id = c.user_id
-       WHERE c.kyc_status='PENDING' ORDER BY u.created_at`
+       FROM users u LEFT JOIN collector_profiles c ON c.user_id = u.id
+       WHERE u.role='COLLECTOR'
+         AND COALESCE(c.kyc_status, 'NOT_SUBMITTED') IN ('NOT_SUBMITTED', 'PENDING')
+       ORDER BY u.created_at`
     ));
   } catch (error) { throw verificationSchemaError(error, 'review'); }
   const signEvidence = async (collector, kind, path) => {
@@ -55,6 +59,9 @@ router.get('/collectors/pending', ah(async (req, res) => {
     }
   };
   const pending_collectors = await Promise.all(rows.map(async (collector) => {
+    if (collector.kyc_status !== 'PENDING') {
+      return { ...collector, id_doc_url: null, live_selfie_url: null, vehicle_photo_url: null, evidence_available: false };
+    }
     const [id_doc_url, live_selfie_url, vehicle_photo_url] = await Promise.all([
       signEvidence(collector, 'id-document', collector.id_doc_url),
       signEvidence(collector, 'selfie', collector.live_selfie_url),
@@ -71,24 +78,53 @@ router.get('/collectors/pending', ah(async (req, res) => {
   res.json({ pending_collectors });
 }));
 
+// GET /admin/collectors/history - recent Admin decisions
+router.get('/collectors/history', ah(async (req, res) => {
+  const limit = Math.max(1, Math.min(100, Number.parseInt(req.query.limit, 10) || 50));
+  try {
+    const { rows } = await db.query(
+      `SELECT h.id, h.collector_user_id AS collector_id, u.full_name, u.email,
+              h.action, h.badge_id, h.reviewed_at, a.full_name AS reviewed_by
+         FROM public.collector_verification_history h
+         JOIN users u ON u.id = h.collector_user_id
+         LEFT JOIN users a ON a.id = h.admin_user_id
+        ORDER BY h.reviewed_at DESC
+        LIMIT $1`,
+      [limit]
+    );
+    res.json({ history: rows });
+  } catch (error) { throw verificationSchemaError(error, 'history'); }
+}));
+
 // PATCH /admin/collectors/:id/verify  (FR-07a) - :id is the collector's user id
 router.patch('/collectors/:id/verify', ah(async (req, res) => {
   const { action } = req.body;
   if (!['APPROVE', 'REJECT'].includes(action)) throw new HttpError(400, 'action must be APPROVE or REJECT');
 
   if (action === 'REJECT') {
-    let rows;
+    const client = await db.pool.connect();
     try {
-      ({ rows } = await db.query(
+      await client.query('BEGIN');
+      const { rows } = await client.query(
         `UPDATE collector_profiles SET kyc_status='REJECTED'
-         WHERE user_id=$1 AND kyc_status='PENDING' RETURNING user_id`,
+         WHERE user_id=$1 AND kyc_status='PENDING' RETURNING badge_id`,
         [req.params.id]
-      ));
-    } catch (error) { throw verificationSchemaError(error, 'review'); }
-    if (!rows[0]) throw new HttpError(409, 'This collector application is no longer pending. Refresh the review queue.');
-    return res.json({ kyc_status: 'REJECTED' });
+      );
+      if (!rows[0]) throw new HttpError(409, 'This collector application is no longer pending. Refresh the review queue.');
+      await client.query(
+        `INSERT INTO public.collector_verification_history
+           (collector_user_id, admin_user_id, action, badge_id)
+         VALUES ($1, $2, 'REJECTED', $3)`,
+        [req.params.id, req.user.id, rows[0].badge_id]
+      );
+      await client.query('COMMIT');
+      return res.json({ kyc_status: 'REJECTED' });
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw verificationSchemaError(error, 'review');
+    } finally { client.release(); }
   }
-  let rows;
+  let application;
   try {
     const { rows: applications } = await db.query(
       `SELECT id_doc_url, live_selfie_url, vehicle_photo_path
@@ -96,7 +132,7 @@ router.patch('/collectors/:id/verify', ah(async (req, res) => {
         WHERE user_id=$1 AND kyc_status='PENDING'`,
       [req.params.id]
     );
-    const application = applications[0];
+    application = applications[0];
     if (!application) throw new HttpError(409, 'This collector application is no longer pending. Refresh the review queue.');
     const evidence = [
       ['id-document', application.id_doc_url],
@@ -107,7 +143,12 @@ router.patch('/collectors/:id/verify', ah(async (req, res) => {
       throw new HttpError(409, 'This application is missing private verification files and cannot be approved.');
     }
     await Promise.all(evidence.map(([, path]) => collectorKycStorage.createSignedUrl(path)));
-    ({ rows } = await db.query(
+  } catch (error) { throw verificationSchemaError(error, 'approval'); }
+
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query(
       `UPDATE collector_profiles
        SET kyc_status='APPROVED', verified_at=now(),
            badge_id = COALESCE(badge_id, 'RC-' || lpad(nextval('public.badge_seq')::text, 3, '0'))
@@ -115,10 +156,20 @@ router.patch('/collectors/:id/verify', ah(async (req, res) => {
          AND id_doc_url=$2 AND live_selfie_url=$3 AND vehicle_photo_path=$4
        RETURNING kyc_status, badge_id`,
       [req.params.id, application.id_doc_url, application.live_selfie_url, application.vehicle_photo_path]
-    ));
-  } catch (error) { throw verificationSchemaError(error, 'approval'); }
-  if (!rows[0]) throw new HttpError(409, 'This collector application is no longer pending. Refresh the review queue.');
-  res.json(rows[0]);
+    );
+    if (!rows[0]) throw new HttpError(409, 'This collector application is no longer pending. Refresh the review queue.');
+    await client.query(
+      `INSERT INTO public.collector_verification_history
+         (collector_user_id, admin_user_id, action, badge_id)
+       VALUES ($1, $2, 'APPROVED', $3)`,
+      [req.params.id, req.user.id, rows[0].badge_id]
+    );
+    await client.query('COMMIT');
+    res.json(rows[0]);
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw verificationSchemaError(error, 'approval');
+  } finally { client.release(); }
 }));
 
 // GET /admin/overview  (FR-07c) daily totals + disputes

@@ -45,15 +45,29 @@ router.get('/collectors/pending', ah(async (req, res) => {
        WHERE c.kyc_status='PENDING' ORDER BY u.created_at`
     ));
   } catch (error) { throw verificationSchemaError(error, 'review'); }
-  const pending_collectors = await Promise.all(rows.map(async (collector) => ({
-    ...collector,
-    id_doc_url: collectorKycStorage.ownedPath(collector.id, 'id-document', collector.id_doc_url)
-      ? await collectorKycStorage.createSignedUrl(collector.id_doc_url) : null,
-    live_selfie_url: collectorKycStorage.ownedPath(collector.id, 'selfie', collector.live_selfie_url)
-      ? await collectorKycStorage.createSignedUrl(collector.live_selfie_url) : null,
-    vehicle_photo_url: collectorKycStorage.ownedPath(collector.id, 'vehicle', collector.vehicle_photo_path)
-      ? await collectorKycStorage.createSignedUrl(collector.vehicle_photo_path) : null
-  })));
+  const signEvidence = async (collector, kind, path) => {
+    if (!collectorKycStorage.ownedPath(collector.id, kind, path)) return null;
+    try { return await collectorKycStorage.createSignedUrl(path); }
+    catch (error) {
+      // Keep the queue available when private storage needs configuration.
+      console.error('[admin/collectors/pending] Could not sign collector evidence', { kind, status: error.status || 503 });
+      return null;
+    }
+  };
+  const pending_collectors = await Promise.all(rows.map(async (collector) => {
+    const [id_doc_url, live_selfie_url, vehicle_photo_url] = await Promise.all([
+      signEvidence(collector, 'id-document', collector.id_doc_url),
+      signEvidence(collector, 'selfie', collector.live_selfie_url),
+      signEvidence(collector, 'vehicle', collector.vehicle_photo_path)
+    ]);
+    return {
+      ...collector,
+      id_doc_url,
+      live_selfie_url,
+      vehicle_photo_url,
+      evidence_available: Boolean(id_doc_url && live_selfie_url && vehicle_photo_url)
+    };
+  }));
   res.json({ pending_collectors });
 }));
 
@@ -63,21 +77,47 @@ router.patch('/collectors/:id/verify', ah(async (req, res) => {
   if (!['APPROVE', 'REJECT'].includes(action)) throw new HttpError(400, 'action must be APPROVE or REJECT');
 
   if (action === 'REJECT') {
-    const { rowCount } = await db.query(`UPDATE collector_profiles SET kyc_status='REJECTED' WHERE user_id=$1`, [req.params.id]);
-    if (!rowCount) throw new HttpError(404, 'Collector KYC not found');
+    let rows;
+    try {
+      ({ rows } = await db.query(
+        `UPDATE collector_profiles SET kyc_status='REJECTED'
+         WHERE user_id=$1 AND kyc_status='PENDING' RETURNING user_id`,
+        [req.params.id]
+      ));
+    } catch (error) { throw verificationSchemaError(error, 'review'); }
+    if (!rows[0]) throw new HttpError(409, 'This collector application is no longer pending. Refresh the review queue.');
     return res.json({ kyc_status: 'REJECTED' });
   }
   let rows;
   try {
+    const { rows: applications } = await db.query(
+      `SELECT id_doc_url, live_selfie_url, vehicle_photo_path
+         FROM collector_profiles
+        WHERE user_id=$1 AND kyc_status='PENDING'`,
+      [req.params.id]
+    );
+    const application = applications[0];
+    if (!application) throw new HttpError(409, 'This collector application is no longer pending. Refresh the review queue.');
+    const evidence = [
+      ['id-document', application.id_doc_url],
+      ['selfie', application.live_selfie_url],
+      ['vehicle', application.vehicle_photo_path]
+    ];
+    if (evidence.some(([kind, path]) => !collectorKycStorage.ownedPath(req.params.id, kind, path))) {
+      throw new HttpError(409, 'This application is missing private verification files and cannot be approved.');
+    }
+    await Promise.all(evidence.map(([, path]) => collectorKycStorage.createSignedUrl(path)));
     ({ rows } = await db.query(
       `UPDATE collector_profiles
        SET kyc_status='APPROVED', verified_at=now(),
            badge_id = COALESCE(badge_id, 'RC-' || lpad(nextval('public.badge_seq')::text, 3, '0'))
-       WHERE user_id=$1 RETURNING kyc_status, badge_id`,
-      [req.params.id]
+       WHERE user_id=$1 AND kyc_status='PENDING'
+         AND id_doc_url=$2 AND live_selfie_url=$3 AND vehicle_photo_path=$4
+       RETURNING kyc_status, badge_id`,
+      [req.params.id, application.id_doc_url, application.live_selfie_url, application.vehicle_photo_path]
     ));
   } catch (error) { throw verificationSchemaError(error, 'approval'); }
-  if (!rows[0]) throw new HttpError(404, 'Collector KYC not found');
+  if (!rows[0]) throw new HttpError(409, 'This collector application is no longer pending. Refresh the review queue.');
   res.json(rows[0]);
 }));
 

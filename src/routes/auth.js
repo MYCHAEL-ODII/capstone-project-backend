@@ -5,7 +5,7 @@ const { promisify } = require('util');
 const { OAuth2Client } = require('google-auth-library');
 const db = require('../db');
 const { HttpError, ah } = require('../utils');
-const { authenticate, requireRole } = require('../middleware/auth');
+const { authenticate } = require('../middleware/auth');
 const passwordResetEmail = require('../services/password-reset-email');
 
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
@@ -264,11 +264,6 @@ router.patch('/password', authenticate, ah(async (req, res) => {
   const passwordHash = await hashPassword(newPassword);
   await db.query('UPDATE users SET password_hash=$1 WHERE id=$2', [passwordHash, req.user.id]);
   res.json({ password_changed: true });
-}));
-
-// POST /auth/otp/verify (Collector) - remains unavailable until an SMS provider is configured
-router.post('/otp/verify', authenticate, requireRole('COLLECTOR'), ah(async (req, res) => {
-  throw new HttpError(503, 'Phone verification is unavailable until an SMS provider is configured');
 }));
 
 module.exports = router;

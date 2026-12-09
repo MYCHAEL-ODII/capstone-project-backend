@@ -12,13 +12,14 @@ router.use(authenticate, requireRole('COLLECTOR'));
 // GET /collectors/profile - current collector verification state
 router.get('/collectors/profile', ah(async (req, res) => {
   const { rows } = await db.query(
-    `SELECT u.phone_verified, c.kyc_status, c.badge_id
+    `SELECT u.phone, u.phone_verified, c.kyc_status, c.badge_id
        FROM users u LEFT JOIN collector_profiles c ON c.user_id=u.id
       WHERE u.id=$1`,
     [req.user.id]
   );
   if (!rows[0]) throw new HttpError(404, 'Collector account not found');
   res.json({
+    has_phone: Boolean(rows[0].phone),
     phone_verified: Boolean(rows[0].phone_verified),
     kyc_status: rows[0].kyc_status || 'NOT_SUBMITTED',
     badge_id: rows[0].badge_id || null

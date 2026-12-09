@@ -28,7 +28,7 @@ Protected routes use `Authorization: Bearer <JWT>`. Passwords are stored as scry
 
 Authenticated accounts can read their own profile with `GET /v1/users/profile` and upload a private avatar with `PUT /v1/users/profile/avatar`. Avatar URLs are signed and expire after one hour. The upload accepts raw JPEG, PNG, or WebP bytes up to 2 MB; only the owning user can change their image.
 
-Collector OTP verification is unavailable until an SMS provider is configured. The backend does not accept a fixed demo OTP. Collectors may submit KYC using the phone number supplied at signup without SMS verification; Admin review shows whether the number was SMS verified. A supplied phone number is not proof of ownership.
+Collector onboarding does not use OTP. Collectors provide a contact number and submit their application from the collector workspace. Admins review the submitted application in the separate Admin portal and approve or reject it. Pickup actions remain unavailable until approval. A supplied phone number is contact information, not proof of ownership.
 
 The separate `RecycleConnect-API-Contract` repository documents the endpoint agreement. Contract files are intentionally not stored in this backend repository.
 

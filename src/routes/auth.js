@@ -43,9 +43,13 @@ const validEmail = (email) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 const normalizePhone = (value) => String(value || '').trim().replace(/[\s().-]/g, '') || null;
 
 async function verifyGoogle(idToken) {
-  // Dev shortcut for Postman testing: id_token = "dev:someone@email.com"
-  if (process.env.ALLOW_DEV_LOGIN === 'true' && idToken.startsWith('dev:')) {
+  // Local Postman shortcut; never allow it to impersonate an account in production.
+  if (idToken.startsWith('dev:')) {
+    if (process.env.NODE_ENV === 'production' || process.env.ALLOW_DEV_LOGIN !== 'true') {
+      throw new HttpError(401, 'Development sign-in is disabled');
+    }
     const email = idToken.slice(4).toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new HttpError(401, 'Invalid development sign-in email');
     return { sub: 'dev-' + email, email, name: email.split('@')[0] };
   }
   try {
@@ -76,7 +80,9 @@ router.post('/google', ah(async (req, res) => {
   let isNew = false;
   const requestedRole = String(role || '').trim().toUpperCase();
 
-  if (user && ['HOUSEHOLD', 'ESTATE'].includes(requestedRole) && user.role !== requestedRole)
+  if (user?.role === 'ADMIN') throw new HttpError(403, 'Admin accounts must sign in through the admin portal');
+
+  if (user && ['HOUSEHOLD', 'ESTATE', 'COLLECTOR'].includes(requestedRole) && user.role !== requestedRole)
     throw new HttpError(403, 'This email is already registered under another role—please use a different email.');
 
   if (!user) {
@@ -145,8 +151,30 @@ router.post('/login', ah(async (req, res) => {
   if (!user?.password_hash || !(await verifyPassword(password, user.password_hash)))
     throw new HttpError(401, 'Email/phone or password is incorrect');
 
+  if (user.role === 'ADMIN') throw new HttpError(403, 'Admin accounts must sign in through the admin portal');
+
   if (expectedRole && user.role !== expectedRole)
     throw new HttpError(403, 'This email is already registered under another role—please use a different email.');
+
+  res.json({ token: issueToken(user), user: publicUser(user), is_new_user: false });
+}));
+
+// POST /auth/admin/login (Public) - dedicated administrator sign-in
+router.post('/admin/login', ah(async (req, res) => {
+  const identifier = String(req.body.email || req.body.identity || '').trim();
+  const password = String(req.body.password || '');
+  if (!identifier || !password) throw new HttpError(400, 'Email/phone and password are required');
+
+  const email = identifier.toLowerCase();
+  const phoneIdentifier = identifier.includes('@') ? identifier : normalizePhone(identifier);
+  const { rows } = await db.query(
+    'SELECT * FROM users WHERE lower(email)=$1 OR phone=$2 LIMIT 1',
+    [email, phoneIdentifier]
+  );
+  const user = rows[0];
+  if (user?.role !== 'ADMIN' || !user.password_hash || !(await verifyPassword(password, user.password_hash))) {
+    throw new HttpError(401, 'Admin email/phone or password is incorrect');
+  }
 
   res.json({ token: issueToken(user), user: publicUser(user), is_new_user: false });
 }));

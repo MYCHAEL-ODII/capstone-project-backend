@@ -2,6 +2,7 @@ const router = require('express').Router();
 const db = require('../db');
 const { MATERIALS, CURRENCY, formatNaira, HttpError, ah } = require('../utils');
 const { authenticate, requireRole } = require('../middleware/auth');
+const collectorKycStorage = require('../services/collector-kyc-storage');
 
 router.use(authenticate, requireRole('ADMIN'));
 
@@ -28,11 +29,21 @@ router.patch('/rates', ah(async (req, res) => {
 router.get('/collectors/pending', ah(async (req, res) => {
   const { rows } = await db.query(
     `SELECT u.id, u.full_name, u.email, u.phone, u.address, c.nin_number, c.id_doc_type, c.id_doc_url,
-            c.live_selfie_url, c.guarantor_name, c.guarantor_phone, c.guarantor_relationship
+            c.live_selfie_url, c.vehicle_plate_number, c.vehicle_photo_path,
+            c.guarantor_name, c.guarantor_phone, c.guarantor_relationship
      FROM collector_profiles c JOIN users u ON u.id = c.user_id
      WHERE c.kyc_status='PENDING' ORDER BY u.created_at`
   );
-  res.json({ pending_collectors: rows });
+  const pending_collectors = await Promise.all(rows.map(async (collector) => ({
+    ...collector,
+    id_doc_url: collectorKycStorage.ownedPath(collector.id, 'id-document', collector.id_doc_url)
+      ? await collectorKycStorage.createSignedUrl(collector.id_doc_url) : null,
+    live_selfie_url: collectorKycStorage.ownedPath(collector.id, 'selfie', collector.live_selfie_url)
+      ? await collectorKycStorage.createSignedUrl(collector.live_selfie_url) : null,
+    vehicle_photo_url: collectorKycStorage.ownedPath(collector.id, 'vehicle', collector.vehicle_photo_path)
+      ? await collectorKycStorage.createSignedUrl(collector.vehicle_photo_path) : null
+  })));
+  res.json({ pending_collectors });
 }));
 
 // PATCH /admin/collectors/:id/verify  (FR-07a) - :id is the collector's user id

@@ -1,8 +1,10 @@
-const router = require('express').Router();
+const express = require('express');
+const router = express.Router();
 const db = require('../db');
 const { MATERIALS, CURRENCY, formatNaira, HttpError, ah } = require('../utils');
 const { authenticate, requireRole, requireApprovedCollector } = require('../middleware/auth');
 const { scheduleNext } = require('../services/scheduling');
+const collectorKycStorage = require('../services/collector-kyc-storage');
 
 router.use(authenticate, requireRole('COLLECTOR'));
 
@@ -23,22 +25,47 @@ router.get('/collectors/profile', ah(async (req, res) => {
 }));
 
 // POST /collectors/kyc  (FR-01)
+router.post('/collectors/kyc/files/:kind', express.raw({
+  type: ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'],
+  limit: collectorKycStorage.MAX_FILE_BYTES
+}), ah(async (req, res) => {
+  const kind = req.params.kind;
+  if (!['id-document', 'selfie', 'vehicle'].includes(kind)) throw new HttpError(400, 'kind must be id-document, selfie or vehicle');
+  const { rows } = await db.query('SELECT phone_verified FROM users WHERE id=$1', [req.user.id]);
+  if (!rows[0] || !rows[0].phone_verified) throw new HttpError(403, 'Verify your phone before uploading collector KYC files');
+  const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  const objectPath = await collectorKycStorage.upload(req.user.id, kind, contentType, req.body);
+  res.status(201).json({ path: objectPath });
+}));
+
 router.post('/collectors/kyc', ah(async (req, res) => {
   const b = req.body;
-  const required = ['nin_number', 'id_doc_type', 'id_doc_url', 'live_selfie_url', 'guarantor_name', 'guarantor_phone', 'guarantor_relationship'];
+  const required = ['nin_number', 'id_doc_type', 'id_doc_path', 'live_selfie_path', 'vehicle_plate_number', 'vehicle_photo_path', 'guarantor_name', 'guarantor_phone', 'guarantor_relationship'];
   const missing = required.filter((k) => !b[k]);
   if (missing.length) throw new HttpError(400, `Missing fields: ${missing.join(', ')}`);
+  if (!collectorKycStorage.ownedPath(req.user.id, 'id-document', b.id_doc_path)
+    || !collectorKycStorage.ownedPath(req.user.id, 'selfie', b.live_selfie_path)
+    || !collectorKycStorage.ownedPath(req.user.id, 'vehicle', b.vehicle_photo_path)) {
+    throw new HttpError(400, 'KYC files must be uploaded to your account before submission');
+  }
+  const plate = String(b.vehicle_plate_number).trim().toUpperCase();
+  if (plate.length < 2 || plate.length > 20) throw new HttpError(400, 'vehicle_plate_number must be between 2 and 20 characters');
+  if (!/^\d{11}$/.test(String(b.nin_number).trim())) throw new HttpError(400, 'nin_number must contain 11 digits');
+  if (!['NIN', 'VOTER_CARD', 'DRIVERS_LICENSE', 'INTERNATIONAL_PASSPORT'].includes(b.id_doc_type)) {
+    throw new HttpError(400, 'Choose a supported identity document type');
+  }
 
   const { rows: u } = await db.query('SELECT phone_verified FROM users WHERE id=$1', [req.user.id]);
-  if (!u[0].phone_verified) throw new HttpError(400, 'Verify your phone with OTP first (POST /auth/otp/verify)');
+  if (!u[0] || !u[0].phone_verified) throw new HttpError(400, 'Verify your phone with OTP first (POST /auth/otp/verify)');
 
   await db.query(
     `INSERT INTO collector_profiles (user_id, kyc_status, nin_number, id_doc_type, id_doc_url, live_selfie_url,
-        guarantor_name, guarantor_phone, guarantor_relationship)
-     VALUES ($1,'PENDING',$2,$3,$4,$5,$6,$7,$8)
+        vehicle_plate_number, vehicle_photo_path, guarantor_name, guarantor_phone, guarantor_relationship)
+     VALUES ($1,'PENDING',$2,$3,$4,$5,$6,$7,$8,$9,$10)
      ON CONFLICT (user_id) DO UPDATE SET kyc_status='PENDING', nin_number=$2, id_doc_type=$3, id_doc_url=$4,
-        live_selfie_url=$5, guarantor_name=$6, guarantor_phone=$7, guarantor_relationship=$8`,
-    [req.user.id, b.nin_number, b.id_doc_type, b.id_doc_url, b.live_selfie_url, b.guarantor_name, b.guarantor_phone, b.guarantor_relationship]
+        live_selfie_url=$5, vehicle_plate_number=$6, vehicle_photo_path=$7, guarantor_name=$8,
+        guarantor_phone=$9, guarantor_relationship=$10`,
+    [req.user.id, b.nin_number, b.id_doc_type, b.id_doc_path, b.live_selfie_path, plate, b.vehicle_photo_path, b.guarantor_name, b.guarantor_phone, b.guarantor_relationship]
   );
   res.status(201).json({ kyc_status: 'PENDING' });
 }));

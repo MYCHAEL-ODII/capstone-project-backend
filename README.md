@@ -9,12 +9,12 @@ The email/password signup and login additions in `src/routes/auth.js`, the profi
 ## Run locally
 
 1. Install dependencies with `npm install`.
-2. Create or update a local `.env` with `PORT`, `JWT_SECRET`, `DATABASE_URL`, `DB_SSL`, and `GOOGLE_CLIENT_ID`. Set `DATABASE_URL` to the Session pooler URI from the Supabase Connect panel and `DB_SSL=true`. Keep `.env` out of Git. `ALLOW_DEV_LOGIN=true` enables the development-only `dev:` Google token shortcut.
+2. Create or update a local `.env` with `PORT`, `JWT_SECRET`, `DATABASE_URL`, `DB_SSL`, and `GOOGLE_CLIENT_ID`. Set `DATABASE_URL` to the Session pooler URI from the Supabase Connect panel and `DB_SSL=true`. Keep `.env` out of Git. `ALLOW_DEV_LOGIN=true` enables the `dev:` Google token shortcut only outside production; it is rejected whenever `NODE_ENV=production`.
 3. Ensure the database schema and required tables exist. This repository archive does not include the base database schema/setup script.
-4. Apply `migrations/20261125_password_auth.sql` after the existing `users` table has been created.
+4. Apply the migrations needed by this checkout after the base `users` and `collector_profiles` tables have been created: `20261125_password_auth.sql`, `20261126_profile_avatar.sql`, and `20261208_collector_kyc_uploads.sql`.
 5. Start with `npm start`.
 
-The local Session pooler connection was verified with a read-only query. Supabase Storage is used for private profile avatars only; this does not enable Supabase Auth. Set `SUPABASE_URL` and the Supabase Secret key (`SUPABASE_SECRET_KEY`, beginning `sb_secret_`) in the backend environment (Render and local `.env`). The older `SUPABASE_SERVICE_ROLE_KEY` JWT remains supported for compatibility. Never add either key to frontend config or Git. `SUPABASE_PROFILE_BUCKET` is optional and defaults to `profile-avatars`. Apply `migrations/20261126_profile_avatar.sql` after the existing `users` table is present; it adds the `avatar_path` column and creates/configures the private bucket for JPEG, PNG, and WebP files up to 2 MB.
+The local Session pooler connection was verified with a read-only query. Supabase Storage is used for private profile avatars and collector KYC evidence; this does not enable Supabase Auth. Set `SUPABASE_URL` and the Supabase Secret key (`SUPABASE_SECRET_KEY`, beginning `sb_secret_`) in the backend environment (Render and local `.env`). The older `SUPABASE_SERVICE_ROLE_KEY` JWT remains supported for compatibility. Never add either key to frontend config or Git. `SUPABASE_PROFILE_BUCKET` is optional and defaults to `profile-avatars`. The profile-avatar migration creates its private bucket (JPEG, PNG, and WebP up to 2 MB); the collector KYC migration creates a private bucket for ID documents, selfies, and vehicle photos up to 5 MB. KYC evidence is for manual admin review only: the service is not connected to NIMC and does not automatically verify an NIN.
 
 ## Authentication routes
 
@@ -26,6 +26,6 @@ Protected routes use `Authorization: Bearer <JWT>`. Passwords are stored as scry
 
 Authenticated accounts can read their own profile with `GET /v1/users/profile` and upload a private avatar with `PUT /v1/users/profile/avatar`. Avatar URLs are signed and expire after one hour. The upload accepts raw JPEG, PNG, or WebP bytes up to 2 MB; only the owning user can change their image.
 
-The collector OTP endpoint still uses the fixed demo code `123456`; it is not production phone verification.
+Collector OTP verification is unavailable until an SMS provider is configured. The backend does not accept a fixed demo OTP, and KYC upload and submission remain blocked until phone verification succeeds.
 
 The separate `RecycleConnect-API-Contract` repository documents the endpoint agreement. Contract files are intentionally not stored in this backend repository.

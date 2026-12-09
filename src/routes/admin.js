@@ -104,7 +104,7 @@ router.delete('/pickups/:id', ah(async (req, res) => {
 
 function verificationSchemaError(error, action) {
   if (['42703', '42P01'].includes(error?.code)) {
-    return new HttpError(503, `Collector ${action} is unavailable because its database setup is incomplete. Apply the collector KYC, badge-sequence, and verification-history migrations, then retry.`);
+    return new HttpError(503, `Collector ${action} is unavailable because its database setup is incomplete. Apply the collector KYC, badge-sequence, verification-history, and two-stage-review migrations, then retry.`);
   }
   return error;
 }
@@ -134,13 +134,20 @@ router.get('/collectors/pending', ah(async (req, res) => {
   try {
     ({ rows } = await db.query(
       `SELECT u.id, u.full_name, u.email, u.phone, u.phone_verified, u.address,
-              COALESCE(c.kyc_status, 'NOT_SUBMITTED') AS kyc_status,
+              COALESCE(u.collector_registration_status, 'APPROVED') AS registration_status,
+              u.collector_registration_reason AS registration_reason,
+              COALESCE(c.kyc_review_status, c.kyc_status, 'NOT_SUBMITTED') AS kyc_status,
+              COALESCE(c.kyc_review_status, c.kyc_status, 'NOT_SUBMITTED') AS kyc_review_status,
+              c.kyc_review_reason,
               c.nin_number, c.id_doc_type, c.id_doc_url,
               c.live_selfie_url, c.vehicle_plate_number, c.vehicle_photo_path,
               c.guarantor_name, c.guarantor_phone, c.guarantor_relationship
        FROM users u LEFT JOIN collector_profiles c ON c.user_id = u.id
-       WHERE u.role='COLLECTOR'
-         AND COALESCE(c.kyc_status, 'NOT_SUBMITTED') IN ('NOT_SUBMITTED', 'PENDING')
+       WHERE u.role='COLLECTOR' AND (
+         COALESCE(u.collector_registration_status, 'APPROVED')='PENDING'
+         OR (COALESCE(u.collector_registration_status, 'APPROVED')='APPROVED'
+             AND COALESCE(c.kyc_review_status, c.kyc_status, 'NOT_SUBMITTED') IN ('PENDING','CHANGES_REQUESTED'))
+       )
        ORDER BY u.created_at`
     ));
   } catch (error) { throw verificationSchemaError(error, 'review'); }
@@ -154,8 +161,11 @@ router.get('/collectors/pending', ah(async (req, res) => {
     }
   };
   const pending_collectors = await Promise.all(rows.map(async (collector) => {
-    if (collector.kyc_status !== 'PENDING') {
-      return { ...collector, id_doc_url: null, live_selfie_url: null, vehicle_photo_url: null, evidence_available: false };
+    if (collector.registration_status !== 'APPROVED' || collector.kyc_review_status !== 'PENDING') {
+      return {
+        ...collector, nin_number: null, id_doc_url: null, live_selfie_url: null,
+        vehicle_photo_url: null, evidence_available: false
+      };
     }
     const [id_doc_url, live_selfie_url, vehicle_photo_url] = await Promise.all([
       signEvidence(collector, 'id-document', collector.id_doc_url),
@@ -173,18 +183,69 @@ router.get('/collectors/pending', ah(async (req, res) => {
   res.json({ pending_collectors });
 }));
 
+// PATCH /admin/collectors/:id/registration - review contact/account details before KYC.
+router.patch('/collectors/:id/registration', ah(async (req, res) => {
+  const { action } = req.body;
+  const reason = String(req.body.reason || '').trim();
+  if (!['APPROVE', 'REJECT'].includes(action)) throw new HttpError(400, 'action must be APPROVE or REJECT');
+  if (action === 'REJECT' && (reason.length < 5 || reason.length > 500))
+    throw new HttpError(400, 'Provide a rejection reason between 5 and 500 characters');
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query(
+      `SELECT id, phone, collector_registration_status FROM users
+        WHERE id=$1 AND role='COLLECTOR' FOR UPDATE`, [req.params.id]
+    );
+    const collector = rows[0];
+    if (!collector) throw new HttpError(404, 'Collector account not found');
+    if (collector.collector_registration_status !== 'PENDING') throw new HttpError(409, 'This account is no longer waiting for registration review');
+    if (action === 'APPROVE' && !collector.phone) throw new HttpError(409, 'Add a contact phone number before approving this collector');
+    const status = action === 'APPROVE' ? 'APPROVED' : 'REJECTED';
+    const finalReason = action === 'REJECT' ? reason : null;
+    await client.query(
+      `UPDATE users SET collector_registration_status=$1, collector_registration_reason=$2,
+              collector_registration_reviewed_at=now(), collector_registration_reviewed_by=$3 WHERE id=$4`,
+      [status, finalReason, req.user.id, collector.id]
+    );
+    await client.query(
+      `INSERT INTO collector_registration_history (collector_user_id, admin_user_id, action, reason)
+       VALUES ($1,$2,$3,$4)`, [collector.id, req.user.id, status, finalReason]
+    );
+    await client.query('INSERT INTO notifications (user_id, message) VALUES ($1,$2)', [
+      collector.id,
+      action === 'APPROVE'
+        ? 'Your collector account passed the initial review. Complete your identity and vehicle KYC to continue.'
+        : `Your collector registration was declined. ${finalReason}`
+    ]);
+    await client.query('COMMIT');
+    res.json({ registration_status: status, reason: finalReason });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw verificationSchemaError(error, 'registration review');
+  } finally { client.release(); }
+}));
+
 // GET /admin/collectors/history - recent Admin decisions
 router.get('/collectors/history', ah(async (req, res) => {
   const limit = Math.max(1, Math.min(100, Number.parseInt(req.query.limit, 10) || 50));
   try {
     const { rows } = await db.query(
-      `SELECT h.id, h.collector_user_id AS collector_id, u.full_name, u.email,
-              h.action, h.badge_id, h.reviewed_at, a.full_name AS reviewed_by
-         FROM public.collector_verification_history h
-         JOIN users u ON u.id = h.collector_user_id
-         LEFT JOIN users a ON a.id = h.admin_user_id
-        ORDER BY h.reviewed_at DESC
-        LIMIT $1`,
+      `SELECT * FROM (
+         SELECT h.id::text AS id, h.collector_user_id AS collector_id, u.full_name, u.email,
+                h.action, h.badge_id, h.reviewed_at, a.full_name AS reviewed_by,
+                h.reason, 'KYC'::text AS stage
+           FROM public.collector_verification_history h
+           JOIN users u ON u.id=h.collector_user_id
+           LEFT JOIN users a ON a.id=h.admin_user_id
+         UNION ALL
+         SELECT h.id::text AS id, h.collector_user_id AS collector_id, u.full_name, u.email,
+                h.action, NULL::text AS badge_id, h.reviewed_at, a.full_name AS reviewed_by,
+                h.reason, 'REGISTRATION'::text AS stage
+           FROM public.collector_registration_history h
+           JOIN users u ON u.id=h.collector_user_id
+           LEFT JOIN users a ON a.id=h.admin_user_id
+       ) decisions ORDER BY reviewed_at DESC LIMIT $1`,
       [limit]
     );
     res.json({ history: rows });
@@ -194,73 +255,69 @@ router.get('/collectors/history', ah(async (req, res) => {
 // PATCH /admin/collectors/:id/verify  (FR-07a) - :id is the collector's user id
 router.patch('/collectors/:id/verify', ah(async (req, res) => {
   const { action } = req.body;
-  if (!['APPROVE', 'REJECT'].includes(action)) throw new HttpError(400, 'action must be APPROVE or REJECT');
+  const reason = String(req.body.reason || '').trim();
+  if (!['APPROVE', 'REJECT', 'REQUEST_CHANGES'].includes(action)) throw new HttpError(400, 'action must be APPROVE, REJECT or REQUEST_CHANGES');
+  if (['REJECT', 'REQUEST_CHANGES'].includes(action) && (reason.length < 5 || reason.length > 500))
+    throw new HttpError(400, 'Provide a reason between 5 and 500 characters');
 
-  if (action === 'REJECT') {
-    const client = await db.pool.connect();
-    try {
-      await client.query('BEGIN');
-      const { rows } = await client.query(
-        `UPDATE collector_profiles SET kyc_status='REJECTED'
-         WHERE user_id=$1 AND kyc_status='PENDING' RETURNING badge_id`,
-        [req.params.id]
-      );
-      if (!rows[0]) throw new HttpError(409, 'This collector application is no longer pending. Refresh the review queue.');
-      await client.query(
-        `INSERT INTO public.collector_verification_history
-           (collector_user_id, admin_user_id, action, badge_id)
-         VALUES ($1, $2, 'REJECTED', $3)`,
-        [req.params.id, req.user.id, rows[0].badge_id]
-      );
-      await client.query('COMMIT');
-      return res.json({ kyc_status: 'REJECTED' });
-    } catch (error) {
-      await client.query('ROLLBACK');
-      throw verificationSchemaError(error, 'review');
-    } finally { client.release(); }
-  }
+  const { rows: registered } = await db.query(
+    `SELECT collector_registration_status FROM users WHERE id=$1 AND role='COLLECTOR'`, [req.params.id]
+  );
+  if (!registered[0]) throw new HttpError(404, 'Collector account not found');
+  if (registered[0].collector_registration_status !== 'APPROVED') throw new HttpError(409, 'The initial collector account review must be approved first');
+
   let application;
-  try {
-    const { rows: applications } = await db.query(
-      `SELECT id_doc_url, live_selfie_url, vehicle_photo_path
-         FROM collector_profiles
-        WHERE user_id=$1 AND kyc_status='PENDING'`,
-      [req.params.id]
+  if (action === 'APPROVE') {
+    const { rows } = await db.query(
+      `SELECT id_doc_url, live_selfie_url, vehicle_photo_path FROM collector_profiles
+        WHERE user_id=$1 AND kyc_review_status='PENDING'`, [req.params.id]
     );
-    application = applications[0];
-    if (!application) throw new HttpError(409, 'This collector application is no longer pending. Refresh the review queue.');
-    const evidence = [
-      ['id-document', application.id_doc_url],
-      ['selfie', application.live_selfie_url],
-      ['vehicle', application.vehicle_photo_path]
-    ];
-    if (evidence.some(([kind, path]) => !collectorKycStorage.ownedPath(req.params.id, kind, path))) {
+    application = rows[0];
+    if (!application) throw new HttpError(409, 'This KYC application is no longer awaiting review. Refresh the queue.');
+    const evidence = [['id-document', application.id_doc_url], ['selfie', application.live_selfie_url], ['vehicle', application.vehicle_photo_path]];
+    if (evidence.some(([kind, path]) => !collectorKycStorage.ownedPath(req.params.id, kind, path)))
       throw new HttpError(409, 'This application is missing private verification files and cannot be approved.');
-    }
-    await Promise.all(evidence.map(([, path]) => collectorKycStorage.createSignedUrl(path)));
-  } catch (error) { throw verificationSchemaError(error, 'approval'); }
+    try { await Promise.all(evidence.map(([, path]) => collectorKycStorage.createSignedUrl(path))); }
+    catch (error) { throw verificationSchemaError(error, 'approval'); }
+  }
 
   const client = await db.pool.connect();
   try {
     await client.query('BEGIN');
-    const { rows } = await client.query(
-      `UPDATE collector_profiles
-       SET kyc_status='APPROVED', verified_at=now(),
-           badge_id = COALESCE(badge_id, 'RC-' || lpad(nextval('public.badge_seq')::text, 3, '0'))
-       WHERE user_id=$1 AND kyc_status='PENDING'
-         AND id_doc_url=$2 AND live_selfie_url=$3 AND vehicle_photo_path=$4
-       RETURNING kyc_status, badge_id`,
-      [req.params.id, application.id_doc_url, application.live_selfie_url, application.vehicle_photo_path]
-    );
-    if (!rows[0]) throw new HttpError(409, 'This collector application is no longer pending. Refresh the review queue.');
+    const reviewStatus = action === 'APPROVE' ? 'APPROVED' : action === 'REJECT' ? 'REJECTED' : 'CHANGES_REQUESTED';
+    const legacyStatus = action === 'APPROVE' ? 'APPROVED' : 'REJECTED';
+    let rows;
+    if (action === 'APPROVE') {
+      ({ rows } = await client.query(
+        `UPDATE collector_profiles
+            SET kyc_status='APPROVED', kyc_review_status='APPROVED', kyc_review_reason=NULL,
+                verified_at=now(), badge_id=COALESCE(badge_id,'RC-'||lpad(nextval('public.badge_seq')::text,3,'0'))
+          WHERE user_id=$1 AND kyc_review_status='PENDING'
+            AND id_doc_url=$2 AND live_selfie_url=$3 AND vehicle_photo_path=$4
+          RETURNING kyc_status, kyc_review_status, badge_id`,
+        [req.params.id, application.id_doc_url, application.live_selfie_url, application.vehicle_photo_path]
+      ));
+    } else {
+      ({ rows } = await client.query(
+        `UPDATE collector_profiles SET kyc_status=$1, kyc_review_status=$2, kyc_review_reason=$3
+          WHERE user_id=$4 AND kyc_review_status='PENDING' RETURNING kyc_status, kyc_review_status, badge_id`,
+        [legacyStatus, reviewStatus, reason, req.params.id]
+      ));
+    }
+    if (!rows[0]) throw new HttpError(409, 'This KYC application is no longer awaiting review. Refresh the queue.');
     await client.query(
       `INSERT INTO public.collector_verification_history
-         (collector_user_id, admin_user_id, action, badge_id)
-       VALUES ($1, $2, 'APPROVED', $3)`,
-      [req.params.id, req.user.id, rows[0].badge_id]
+         (collector_user_id, admin_user_id, action, badge_id, reason)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [req.params.id, req.user.id, reviewStatus, rows[0].badge_id, reason || null]
     );
+    const message = action === 'APPROVE'
+      ? `Your collector KYC was approved${rows[0].badge_id ? ` · badge ${rows[0].badge_id}` : ''}.`
+      : action === 'REQUEST_CHANGES' ? `Please update your collector KYC and resubmit. Admin note: ${reason}`
+        : `Your collector KYC was declined. Admin note: ${reason}`;
+    await client.query('INSERT INTO notifications (user_id, message) VALUES ($1,$2)', [req.params.id, message]);
     await client.query('COMMIT');
-    res.json(rows[0]);
+    res.json({ ...rows[0], reason: reason || null });
   } catch (error) {
     await client.query('ROLLBACK');
     throw verificationSchemaError(error, 'approval');

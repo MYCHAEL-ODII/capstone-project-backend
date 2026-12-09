@@ -15,7 +15,9 @@ function authenticate(req, res, next) {
         if (rows[0].is_suspended) return next(new HttpError(403, 'Account suspended. Contact support.'));
         next();
       })
-      .catch(next);
+      .catch((error) => next(error?.code === '42703'
+        ? new HttpError(503, 'Account moderation database setup is incomplete. Apply the admin moderation SQL migration, then retry.')
+        : error));
   } catch {
     next(new HttpError(401, 'Invalid or expired token'));
   }
@@ -29,8 +31,11 @@ const requireRole = (...roles) => (req, res, next) =>
 
 // Collector must be admin-approved before using map/weigh features
 const requireApprovedCollector = ah(async (req, res, next) => {
-  const { rows } = await db.query('SELECT kyc_status, badge_id FROM collector_profiles WHERE user_id=$1', [req.user.id]);
-  if (!rows[0] || rows[0].kyc_status !== 'APPROVED')
+  const { rows } = await db.query(
+    `SELECT c.kyc_status, c.badge_id, u.collector_registration_status
+       FROM collector_profiles c JOIN users u ON u.id=c.user_id WHERE c.user_id=$1`, [req.user.id]
+  );
+  if (rows[0]?.collector_registration_status !== 'APPROVED' || rows[0]?.kyc_status !== 'APPROVED')
     throw new HttpError(403, 'Collector KYC not approved yet');
   req.collector = rows[0];
   next();

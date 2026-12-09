@@ -14,8 +14,17 @@ const scrypt = promisify(crypto.scrypt);
 const SELF_SERVICE_ROLES = ['HOUSEHOLD', 'ESTATE', 'COLLECTOR'];
 const SHARED_HOME_ROLES = new Set(['HOUSEHOLD', 'ESTATE']);
 
+function collectorReviewSchemaError(error) {
+  if (error?.code === '42703') return new HttpError(503, 'Collector review database setup is incomplete. Apply the two-stage collector review SQL migration, then retry.');
+  return error;
+}
+
 function publicUser(user, activeRole = user.role) {
-  const { password_hash, google_id, avatar_path, ...safeUser } = user;
+  const {
+    password_hash, google_id, avatar_path, is_suspended, suspended_at, suspended_by, suspension_reason,
+    collector_registration_status, collector_registration_reason, collector_registration_reviewed_at,
+    collector_registration_reviewed_by, ...safeUser
+  } = user;
   return {
     ...safeUser,
     role: activeRole,
@@ -120,10 +129,13 @@ router.post('/google', ah(async (req, res) => {
   if (!user) {
     if (!requestedRole)
       throw new HttpError(400, 'role must be HOUSEHOLD, ESTATE or COLLECTOR');
-    ({ rows } = await db.query(
-      'INSERT INTO users (role, account_roles, full_name, email, google_id) VALUES ($1, ARRAY[$1]::text[], $2,$3,$4) RETURNING *',
-      [requestedRole, g.name, g.email, g.sub]
-    ));
+    try {
+      ({ rows } = await db.query(
+        `INSERT INTO users (role, account_roles, full_name, email, google_id, collector_registration_status)
+         VALUES ($1, ARRAY[$1]::text[], $2,$3,$4, CASE WHEN $1='COLLECTOR' THEN 'PENDING' ELSE 'APPROVED' END) RETURNING *`,
+        [requestedRole, g.name, g.email, g.sub]
+      ));
+    } catch (error) { throw collectorReviewSchemaError(error); }
     user = rows[0];
     isNew = true;
   } else {
@@ -160,6 +172,7 @@ router.post('/signup', ah(async (req, res) => {
   if (password.length < 8 || password.length > 128) throw new HttpError(400, 'password must be between 8 and 128 characters');
   if (!['HOUSEHOLD', 'ESTATE', 'COLLECTOR'].includes(role))
     throw new HttpError(400, 'role must be HOUSEHOLD, ESTATE or COLLECTOR');
+  if (role === 'COLLECTOR' && !phone) throw new HttpError(400, 'A contact phone number is required for collector registration');
 
   const { rows: existingRows } = await db.query('SELECT * FROM users WHERE lower(email)=$1 LIMIT 1', [email]);
   if (existingRows[0]) {
@@ -186,12 +199,13 @@ router.post('/signup', ah(async (req, res) => {
   let rows;
   try {
     ({ rows } = await db.query(
-      'INSERT INTO users (role, account_roles, full_name, email, phone, password_hash) VALUES ($1, ARRAY[$1]::text[],$2,$3,$4,$5) RETURNING *',
+      `INSERT INTO users (role, account_roles, full_name, email, phone, password_hash, collector_registration_status)
+       VALUES ($1, ARRAY[$1]::text[],$2,$3,$4,$5, CASE WHEN $1='COLLECTOR' THEN 'PENDING' ELSE 'APPROVED' END) RETURNING *`,
       [role, fullName, email, phone, passwordHash]
     ));
   } catch (error) {
     if (error.code === '23505') throw new HttpError(409, 'An account with this email already exists. Sign in or use Google.');
-    throw error;
+    throw collectorReviewSchemaError(error);
   }
 
   const user = rows[0];

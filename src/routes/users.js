@@ -12,7 +12,11 @@ const profileImageBody = express.raw({
   limit: '2mb'
 });
 const safeUser = (user, activeRole = user.role) => {
-  const { avatar_path, password_hash, google_id, ...publicFields } = user;
+  const {
+    avatar_path, password_hash, google_id, is_suspended, suspended_at, suspended_by, suspension_reason,
+    collector_registration_status, collector_registration_reason, collector_registration_reviewed_at,
+    collector_registration_reviewed_by, ...publicFields
+  } = user;
   return { ...publicFields, role: activeRole };
 };
 
@@ -26,6 +30,33 @@ router.get('/profile', authenticate, ah(async (req, res) => {
   if (!user) throw new HttpError(404, 'User not found');
   const profileImageUrl = user.avatar_path ? await profileStorage.createSignedUrl(user.avatar_path) : null;
   res.json({ user: safeUser(user, req.user.role), profile_image_url: profileImageUrl });
+}));
+
+// Collector profile settings need a supported way to add or correct the signup phone.
+router.patch('/profile', authenticate, requireRole('HOUSEHOLD', 'ESTATE', 'COLLECTOR'), ah(async (req, res) => {
+  const { full_name, address, phone } = req.body;
+  if (req.user.role === 'COLLECTOR') {
+    const name = String(full_name || '').trim();
+    const normalizedPhone = String(phone || '').trim().replace(/[\s().-]/g, '');
+    if (name && (name.length < 2 || name.length > 120)) throw new HttpError(400, 'full_name must be between 2 and 120 characters');
+    if (!/^\+?\d{7,15}$/.test(normalizedPhone)) throw new HttpError(400, 'Enter a contact number with 7 to 15 digits, optionally starting with +');
+    const { rows } = await db.query(
+      `UPDATE users SET full_name=COALESCE(NULLIF($1,''),full_name),
+              address=COALESCE(NULLIF($2,''),address),
+              phone=$3, phone_verified=CASE WHEN phone IS DISTINCT FROM $3 THEN false ELSE phone_verified END
+        WHERE id=$4 RETURNING *`,
+      [name, String(address || '').trim(), normalizedPhone, req.user.id]
+    );
+    if (!rows[0]) throw new HttpError(404, 'Collector account not found');
+    res.json({ user: safeUser(rows[0], req.user.role) });
+    return;
+  }
+  if (!full_name || !address) throw new HttpError(400, 'full_name and address are required');
+  const { rows } = await db.query(
+    'UPDATE users SET full_name=$1, address=$2, phone=$3 WHERE id=$4 RETURNING *',
+    [full_name, address, phone || null, req.user.id]
+  );
+  res.json({ user: safeUser(rows[0], req.user.role) });
 }));
 
 // Store profile images privately in Supabase Storage; never accept a client-supplied object path.
@@ -62,16 +93,6 @@ router.put('/profile/avatar', authenticate, (req, res, next) => {
 router.use(authenticate, requireRole('HOUSEHOLD', 'ESTATE'));
 
 // PATCH /users/profile - update account details without resetting recurring pickups
-router.patch('/profile', ah(async (req, res) => {
-  const { full_name, address, phone } = req.body;
-  if (!full_name || !address) throw new HttpError(400, 'full_name and address are required');
-  const { rows } = await db.query(
-    'UPDATE users SET full_name=$1, address=$2, phone=$3 WHERE id=$4 RETURNING *',
-    [full_name, address, phone || null, req.user.id]
-  );
-  res.json({ user: safeUser(rows[0], req.user.role) });
-}));
-
 // PATCH /users/onboarding  (FR-01)
 router.patch('/onboarding', ah(async (req, res) => {
   const { full_name, address, phone, pickup_interval, usual_materials, lat, lng } = req.body;

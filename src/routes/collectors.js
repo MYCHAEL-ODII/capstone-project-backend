@@ -9,19 +9,43 @@ const pickupEvidenceStorage = require('../services/pickup-evidence-storage');
 
 router.use(authenticate, requireRole('COLLECTOR'));
 
+function normalizeContactNumber(value, label) {
+  const normalized = String(value || '').trim().replace(/[\s().-]/g, '');
+  if (!/^\+?\d{7,15}$/.test(normalized)) {
+    throw new HttpError(400, `${label} must contain 7 to 15 digits, optionally starting with +`);
+  }
+  return normalized;
+}
+
+function collectorReviewSchemaError(error) {
+  if (['42703', '42P01'].includes(error?.code)) {
+    return new HttpError(503, 'Collector review setup is incomplete. Apply the collector KYC storage, verification history, badge sequence, and two-stage review SQL migrations, then retry.');
+  }
+  return error;
+}
+
 // GET /collectors/profile - current collector verification state
 router.get('/collectors/profile', ah(async (req, res) => {
-  const { rows } = await db.query(
-    `SELECT u.phone, u.phone_verified, c.kyc_status, c.badge_id
+  let rows;
+  try {
+    ({ rows } = await db.query(
+    `SELECT u.phone, u.phone_verified, u.collector_registration_status,
+            u.collector_registration_reason, c.kyc_status, c.kyc_review_status,
+            c.kyc_review_reason, c.badge_id
        FROM users u LEFT JOIN collector_profiles c ON c.user_id=u.id
       WHERE u.id=$1`,
     [req.user.id]
-  );
+    ));
+  } catch (error) { throw collectorReviewSchemaError(error); }
   if (!rows[0]) throw new HttpError(404, 'Collector account not found');
   res.json({
     has_phone: Boolean(rows[0].phone),
     phone_verified: Boolean(rows[0].phone_verified),
+    registration_status: rows[0].collector_registration_status || 'APPROVED',
+    registration_reason: rows[0].collector_registration_reason || null,
     kyc_status: rows[0].kyc_status || 'NOT_SUBMITTED',
+    kyc_review_status: rows[0].kyc_review_status || rows[0].kyc_status || 'NOT_SUBMITTED',
+    kyc_review_reason: rows[0].kyc_review_reason || null,
     badge_id: rows[0].badge_id || null
   });
 }));
@@ -68,8 +92,11 @@ router.post('/collectors/kyc/files/:kind', express.raw({
 }), ah(async (req, res) => {
   const kind = req.params.kind;
   if (!['id-document', 'selfie', 'vehicle'].includes(kind)) throw new HttpError(400, 'kind must be id-document, selfie or vehicle');
-  const { rows } = await db.query('SELECT phone FROM users WHERE id=$1', [req.user.id]);
-  if (!rows[0]?.phone) throw new HttpError(400, 'Add a phone number to your account before uploading collector KYC files');
+  let rows;
+  try { ({ rows } = await db.query('SELECT phone, collector_registration_status FROM users WHERE id=$1', [req.user.id])); }
+  catch (error) { throw collectorReviewSchemaError(error); }
+  if (rows[0]?.collector_registration_status !== 'APPROVED') throw new HttpError(403, 'Complete the initial Admin account review before uploading KYC files');
+  if (!rows[0]?.phone) throw new HttpError(400, 'Add a contact number to your account before uploading collector KYC files');
   const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
   const objectPath = await collectorKycStorage.upload(req.user.id, kind, contentType, req.body);
   res.status(201).json({ path: objectPath });
@@ -77,6 +104,20 @@ router.post('/collectors/kyc/files/:kind', express.raw({
 
 router.post('/collectors/kyc', ah(async (req, res) => {
   const b = req.body;
+  let accounts;
+  try {
+    ({ rows: accounts } = await db.query(
+      `SELECT u.phone, u.collector_registration_status, c.kyc_review_status
+         FROM users u LEFT JOIN collector_profiles c ON c.user_id=u.id WHERE u.id=$1`, [req.user.id]
+    ));
+  } catch (error) { throw collectorReviewSchemaError(error); }
+  const account = accounts[0];
+  if (!account) throw new HttpError(404, 'Collector account not found');
+  if (account.collector_registration_status !== 'APPROVED') throw new HttpError(403, 'Your account must pass the initial Admin review before KYC submission');
+  if (!account.phone) throw new HttpError(400, 'Add a contact number to your account before submitting collector KYC');
+  if (['PENDING', 'APPROVED'].includes(account.kyc_review_status)) {
+    throw new HttpError(409, account.kyc_review_status === 'PENDING' ? 'Your KYC is already waiting for Admin review' : 'Your KYC has already been approved');
+  }
   const required = ['nin_number', 'id_doc_type', 'id_doc_path', 'live_selfie_path', 'vehicle_plate_number', 'vehicle_photo_path', 'guarantor_name', 'guarantor_phone', 'guarantor_relationship'];
   const missing = required.filter((k) => !b[k]);
   if (missing.length) throw new HttpError(400, `Missing fields: ${missing.join(', ')}`);
@@ -87,23 +128,27 @@ router.post('/collectors/kyc', ah(async (req, res) => {
   }
   const plate = String(b.vehicle_plate_number).trim().toUpperCase();
   if (plate.length < 2 || plate.length > 20) throw new HttpError(400, 'vehicle_plate_number must be between 2 and 20 characters');
-  if (!/^\d{11}$/.test(String(b.nin_number).trim())) throw new HttpError(400, 'nin_number must contain 11 digits');
+  const ninNumber = String(b.nin_number).trim();
+  if (!/^\d{11}$/.test(ninNumber)) throw new HttpError(400, 'Enter the NIN as exactly 11 digits, without spaces or symbols');
   if (!['NIN', 'VOTER_CARD', 'DRIVERS_LICENSE', 'INTERNATIONAL_PASSPORT'].includes(b.id_doc_type)) {
     throw new HttpError(400, 'Choose a supported identity document type');
   }
 
-  const { rows: u } = await db.query('SELECT phone FROM users WHERE id=$1', [req.user.id]);
-  if (!u[0]?.phone) throw new HttpError(400, 'Add a phone number to your account before submitting collector KYC');
+  const guarantorPhone = normalizeContactNumber(b.guarantor_phone, 'Guarantor phone number');
+  const guarantorName = String(b.guarantor_name).trim();
+  const guarantorRelationship = String(b.guarantor_relationship).trim();
+  if (guarantorName.length < 2 || guarantorName.length > 120) throw new HttpError(400, 'Guarantor name must be between 2 and 120 characters');
+  if (guarantorRelationship.length < 2 || guarantorRelationship.length > 80) throw new HttpError(400, 'Relationship must be between 2 and 80 characters');
 
-  await db.query(
-    `INSERT INTO collector_profiles (user_id, kyc_status, nin_number, id_doc_type, id_doc_url, live_selfie_url,
+  try { await db.query(
+    `INSERT INTO collector_profiles (user_id, kyc_status, kyc_review_status, kyc_review_reason, nin_number, id_doc_type, id_doc_url, live_selfie_url,
         vehicle_plate_number, vehicle_photo_path, guarantor_name, guarantor_phone, guarantor_relationship)
-     VALUES ($1,'PENDING',$2,$3,$4,$5,$6,$7,$8,$9,$10)
-     ON CONFLICT (user_id) DO UPDATE SET kyc_status='PENDING', nin_number=$2, id_doc_type=$3, id_doc_url=$4,
-        live_selfie_url=$5, vehicle_plate_number=$6, vehicle_photo_path=$7, guarantor_name=$8,
-        guarantor_phone=$9, guarantor_relationship=$10`,
-    [req.user.id, b.nin_number, b.id_doc_type, b.id_doc_path, b.live_selfie_path, plate, b.vehicle_photo_path, b.guarantor_name, b.guarantor_phone, b.guarantor_relationship]
-  );
+     VALUES ($1,'PENDING','PENDING',NULL,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+     ON CONFLICT (user_id) DO UPDATE SET kyc_status='PENDING', kyc_review_status='PENDING', kyc_review_reason=NULL,
+        nin_number=$2, id_doc_type=$3, id_doc_url=$4, live_selfie_url=$5, vehicle_plate_number=$6,
+        vehicle_photo_path=$7, guarantor_name=$8, guarantor_phone=$9, guarantor_relationship=$10`,
+    [req.user.id, ninNumber, b.id_doc_type, b.id_doc_path, b.live_selfie_path, plate, b.vehicle_photo_path, guarantorName, guarantorPhone, guarantorRelationship]
+  ); } catch (error) { throw collectorReviewSchemaError(error); }
   res.status(201).json({ kyc_status: 'PENDING' });
 }));
 

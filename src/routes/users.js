@@ -11,21 +11,21 @@ const profileImageBody = express.raw({
   type: (req) => PROFILE_IMAGE_TYPES.has(String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase()),
   limit: '2mb'
 });
-const safeUser = (user) => {
+const safeUser = (user, activeRole = user.role) => {
   const { avatar_path, password_hash, google_id, ...publicFields } = user;
-  return publicFields;
+  return { ...publicFields, role: activeRole };
 };
 
 // Read the signed image URL for the currently authenticated account.
 router.get('/profile', authenticate, ah(async (req, res) => {
   const { rows } = await db.query(
-    'SELECT id, role, full_name, email, phone, address, is_paused, password_hash IS NOT NULL AS has_password, avatar_path FROM users WHERE id=$1',
+    'SELECT id, role, account_roles, full_name, email, phone, address, is_paused, password_hash IS NOT NULL AS has_password, avatar_path FROM users WHERE id=$1',
     [req.user.id]
   );
   const user = rows[0];
   if (!user) throw new HttpError(404, 'User not found');
   const profileImageUrl = user.avatar_path ? await profileStorage.createSignedUrl(user.avatar_path) : null;
-  res.json({ user: safeUser(user), profile_image_url: profileImageUrl });
+  res.json({ user: safeUser(user, req.user.role), profile_image_url: profileImageUrl });
 }));
 
 // Store profile images privately in Supabase Storage; never accept a client-supplied object path.
@@ -69,7 +69,7 @@ router.patch('/profile', ah(async (req, res) => {
     'UPDATE users SET full_name=$1, address=$2, phone=$3 WHERE id=$4 RETURNING *',
     [full_name, address, phone || null, req.user.id]
   );
-  res.json({ user: safeUser(rows[0]) });
+  res.json({ user: safeUser(rows[0], req.user.role) });
 }));
 
 // PATCH /users/onboarding  (FR-01)
@@ -90,12 +90,12 @@ router.patch('/onboarding', ah(async (req, res) => {
      WHERE id=$8 RETURNING *`,
     [full_name, address, phone || null, finalInterval, mats, lat ?? null, lng ?? null, req.user.id]
   );
-  const user = rows[0];
+  const user = { ...rows[0], role: req.user.role };
 
   // Replace any old scheduled recurring pickup with a fresh one
   await db.query(`DELETE FROM pickups WHERE user_id=$1 AND pickup_type='RECURRING' AND status='SCHEDULED'`, [user.id]);
   const next = await createFirstRecurring(db, user);
-  res.json({ user: safeUser(user), next_pickup: next.toISOString() });
+  res.json({ user: safeUser(user, req.user.role), next_pickup: next.toISOString() });
 }));
 
 // PATCH /users/pause-toggle  (FR-03)

@@ -11,13 +11,43 @@ const passwordResetEmail = require('../services/password-reset-email');
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 const scrypt = promisify(crypto.scrypt);
 
-function publicUser(user) {
+const SELF_SERVICE_ROLES = ['HOUSEHOLD', 'ESTATE', 'COLLECTOR'];
+const SHARED_HOME_ROLES = new Set(['HOUSEHOLD', 'ESTATE']);
+
+function publicUser(user, activeRole = user.role) {
   const { password_hash, google_id, avatar_path, ...safeUser } = user;
-  return safeUser;
+  return {
+    ...safeUser,
+    role: activeRole,
+    account_roles: Array.isArray(user.account_roles) && user.account_roles.length
+      ? user.account_roles
+      : [user.role]
+  };
 }
 
-function issueToken(user) {
-  return jwt.sign({ id: user.id, role: user.role }, process.env.JWT_SECRET, { expiresIn: '7d' });
+function issueToken(user, activeRole = user.role) {
+  return jwt.sign({ id: user.id, role: activeRole }, process.env.JWT_SECRET, { expiresIn: '7d' });
+}
+
+async function addSharedHomeRole(user, requestedRole) {
+  const currentRoles = Array.isArray(user.account_roles) && user.account_roles.length
+    ? user.account_roles
+    : [user.role];
+  if (currentRoles.includes(requestedRole)) return { user, isNewRole: false };
+  if (!SHARED_HOME_ROLES.has(user.role) || !SHARED_HOME_ROLES.has(requestedRole)) {
+    throw new HttpError(403, 'This account cannot use the selected role.');
+  }
+  const { rows } = await db.query(
+    `UPDATE users
+        SET account_roles = CASE
+          WHEN $2 = ANY(COALESCE(account_roles, ARRAY[role]::text[])) THEN COALESCE(account_roles, ARRAY[role]::text[])
+          ELSE array_append(COALESCE(account_roles, ARRAY[role]::text[]), $2)
+        END
+      WHERE id=$1
+      RETURNING *`,
+    [user.id, requestedRole]
+  );
+  return { user: rows[0], isNewRole: true };
 }
 
 async function hashPassword(password) {
@@ -82,24 +112,38 @@ router.post('/google', ah(async (req, res) => {
   const requestedRole = String(role || '').trim().toUpperCase();
 
   if (user?.role === 'ADMIN') throw new HttpError(403, 'Admin accounts must sign in through the admin portal');
-
-  if (user && ['HOUSEHOLD', 'ESTATE', 'COLLECTOR'].includes(requestedRole) && user.role !== requestedRole)
-    throw new HttpError(403, 'This email is already registered under another role—please use a different email.');
+  if (requestedRole && !SELF_SERVICE_ROLES.includes(requestedRole)) {
+    throw new HttpError(400, 'role must be HOUSEHOLD, ESTATE or COLLECTOR');
+  }
 
   if (!user) {
-    if (!['HOUSEHOLD', 'ESTATE', 'COLLECTOR'].includes(role))
+    if (!requestedRole)
       throw new HttpError(400, 'role must be HOUSEHOLD, ESTATE or COLLECTOR');
     ({ rows } = await db.query(
-      'INSERT INTO users (role, full_name, email, google_id) VALUES ($1,$2,$3,$4) RETURNING *',
-      [role, g.name, g.email, g.sub]
+      'INSERT INTO users (role, account_roles, full_name, email, google_id) VALUES ($1, ARRAY[$1]::text[], $2,$3,$4) RETURNING *',
+      [requestedRole, g.name, g.email, g.sub]
     ));
     user = rows[0];
     isNew = true;
-  } else if (!user.google_id) {
-    await db.query('UPDATE users SET google_id=$1 WHERE id=$2', [g.sub, user.id]);
+  } else {
+    if (requestedRole) {
+      const result = await addSharedHomeRole(user, requestedRole);
+      user = result.user;
+      user.is_new_role = result.isNewRole;
+    }
+    if (!user.google_id) {
+      const linked = await db.query('UPDATE users SET google_id=$1 WHERE id=$2 RETURNING *', [g.sub, user.id]);
+      user = linked.rows[0];
+    }
   }
 
-  res.json({ token: issueToken(user), user: publicUser(user), is_new_user: isNew });
+  const activeRole = requestedRole || user.role;
+  res.json({
+    token: issueToken(user, activeRole),
+    user: publicUser(user, activeRole),
+    is_new_user: isNew,
+    is_new_role: Boolean(user.is_new_role)
+  });
 }));
 
 // POST /auth/signup (Public) - email/password registration
@@ -116,14 +160,32 @@ router.post('/signup', ah(async (req, res) => {
   if (!['HOUSEHOLD', 'ESTATE', 'COLLECTOR'].includes(role))
     throw new HttpError(400, 'role must be HOUSEHOLD, ESTATE or COLLECTOR');
 
-  const { rows: existing } = await db.query('SELECT id FROM users WHERE lower(email)=$1 LIMIT 1', [email]);
-  if (existing.length) throw new HttpError(409, 'An account with this email already exists. Sign in or use Google.');
+  const { rows: existingRows } = await db.query('SELECT * FROM users WHERE lower(email)=$1 LIMIT 1', [email]);
+  if (existingRows[0]) {
+    const existing = existingRows[0];
+    if (!SHARED_HOME_ROLES.has(existing.role) || !SHARED_HOME_ROLES.has(role) || existing.role === role) {
+      throw new HttpError(409, 'An account with this email already exists. Sign in or use Google.');
+    }
+    if (!existing.password_hash) {
+      throw new HttpError(409, 'This email already uses Google sign-in. Choose the requested role and continue with Google.');
+    }
+    if (!(await verifyPassword(password, existing.password_hash))) {
+      throw new HttpError(401, 'The password does not match the existing account.');
+    }
+    const { user, isNewRole } = await addSharedHomeRole(existing, role);
+    return res.status(200).json({
+      token: issueToken(user, role),
+      user: publicUser(user, role),
+      is_new_user: false,
+      is_new_role: isNewRole
+    });
+  }
 
   const passwordHash = await hashPassword(password);
   let rows;
   try {
     ({ rows } = await db.query(
-      'INSERT INTO users (role, full_name, email, phone, password_hash) VALUES ($1,$2,$3,$4,$5) RETURNING *',
+      'INSERT INTO users (role, account_roles, full_name, email, phone, password_hash) VALUES ($1, ARRAY[$1]::text[],$2,$3,$4,$5) RETURNING *',
       [role, fullName, email, phone, passwordHash]
     ));
   } catch (error) {
@@ -132,7 +194,7 @@ router.post('/signup', ah(async (req, res) => {
   }
 
   const user = rows[0];
-  res.status(201).json({ token: issueToken(user), user: publicUser(user), is_new_user: true });
+  res.status(201).json({ token: issueToken(user, role), user: publicUser(user, role), is_new_user: true, is_new_role: true });
 }));
 
 // POST /auth/login (Public) - email or phone plus password
@@ -153,11 +215,18 @@ router.post('/login', ah(async (req, res) => {
     throw new HttpError(401, 'Email/phone or password is incorrect');
 
   if (user.role === 'ADMIN') throw new HttpError(403, 'Admin accounts must sign in through the admin portal');
+  if (expectedRole && !SELF_SERVICE_ROLES.includes(expectedRole)) throw new HttpError(400, 'Unsupported sign-in role');
+  const activeRole = expectedRole || user.role;
+  const { user: activeUser, isNewRole } = expectedRole
+    ? await addSharedHomeRole(user, expectedRole)
+    : { user, isNewRole: false };
 
-  if (expectedRole && user.role !== expectedRole)
-    throw new HttpError(403, 'This email is already registered under another role—please use a different email.');
-
-  res.json({ token: issueToken(user), user: publicUser(user), is_new_user: false });
+  res.json({
+    token: issueToken(activeUser, activeRole),
+    user: publicUser(activeUser, activeRole),
+    is_new_user: false,
+    is_new_role: isNewRole
+  });
 }));
 
 // POST /auth/password/reset-request (Public) - sends a short-lived link for non-admin accounts.

@@ -30,6 +30,8 @@ Authenticated accounts can read their own profile with `GET /v1/users/profile` a
 
 Collector onboarding does not use OTP. Collectors provide a contact number and submit their application from the collector workspace. Admins review the submitted application in the separate Admin portal and approve or reject it. Pickup actions remain unavailable until approval. A supplied phone number is contact information, not proof of ownership.
 
+Household and Estate Manager roles can share one account. Apply `migrations/20261208_household_estate_shared_roles.sql` before deploying the matching auth routes; the selected role is stored in the session token while both roles use the same account profile and pickup data.
+
 New collector accounts appear in the Admin verification list as `NOT_SUBMITTED`; Admin decisions are recorded in `collector_verification_history`. Apply `migrations/20261208_collector_verification_history.sql` in Supabase before using the Admin review history or making approval/decline decisions. The migration backfills existing approvals that have a `verified_at` value.
 
 The separate `RecycleConnect-API-Contract` repository documents the endpoint agreement. Contract files are intentionally not stored in this backend repository.

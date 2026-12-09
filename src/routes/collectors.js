@@ -33,10 +33,10 @@ router.get('/collector/summary', requireApprovedCollector, ah(async (req, res) =
       `SELECT COUNT(*) FILTER (WHERE status IN ('COMPLETED','DISPUTED'))::int AS completed_pickups,
               COALESCE(SUM(total_kg) FILTER (WHERE status IN ('COMPLETED','DISPUTED')),0)::float AS collected_kg,
               COUNT(*) FILTER (WHERE status IN ('SCHEDULED','EN_ROUTE','ARRIVED'))::int AS open_pickups
-       FROM pickups WHERE collector_id=$1`, [req.user.id]),
+       FROM pickups WHERE collector_id=$1 AND admin_removed_at IS NULL`, [req.user.id]),
     db.query(
       `SELECT id AS pickup_id, scheduled_date, status, total_kg
-       FROM pickups WHERE collector_id=$1 AND status IN ('COMPLETED','DISPUTED')
+       FROM pickups WHERE collector_id=$1 AND admin_removed_at IS NULL AND status IN ('COMPLETED','DISPUTED')
        ORDER BY scheduled_date DESC LIMIT 5`, [req.user.id])
   ]);
   res.json({ ...totals.rows[0], recent: recent.rows });
@@ -50,13 +50,13 @@ router.get('/collector/history', ah(async (req, res) => {
     `SELECT id AS pickup_id, scheduled_date, status, materials, total_kg, total_payout,
             confirmation_status, householder_present
        FROM pickups
-      WHERE collector_id=$1
+      WHERE collector_id=$1 AND admin_removed_at IS NULL
       ORDER BY scheduled_date DESC
       LIMIT $2 OFFSET $3`,
     [req.user.id, limit, (page - 1) * limit]
   );
   const { rows: countRows } = await db.query(
-    'SELECT COUNT(*)::int AS total FROM pickups WHERE collector_id=$1', [req.user.id]
+    'SELECT COUNT(*)::int AS total FROM pickups WHERE collector_id=$1 AND admin_removed_at IS NULL', [req.user.id]
   );
   res.json({ history: rows, page, page_size: limit, total: countRows[0].total });
 }));
@@ -114,7 +114,7 @@ router.get('/collector/map-pins', requireApprovedCollector, ah(async (req, res) 
   const { rows } = await db.query(
     `SELECT p.id AS pickup_id, u.lat, u.lng, u.address, p.scheduled_date, p.status, p.materials, p.load_photo_url
      FROM pickups p JOIN users u ON u.id = p.user_id
-     WHERE p.status IN ('SCHEDULED','EN_ROUTE','ARRIVED')
+     WHERE p.admin_removed_at IS NULL AND p.status IN ('SCHEDULED','EN_ROUTE','ARRIVED')
        AND (p.collector_id IS NULL OR p.collector_id=$1)
        AND ($2::date IS NULL OR (p.scheduled_date AT TIME ZONE 'UTC')::date = $2::date)
      ORDER BY p.scheduled_date`,
@@ -134,7 +134,12 @@ router.patch('/collector/pickups/:id/status', requireApprovedCollector, ah(async
 
   if (status === 'EN_ROUTE') {
     if (pickup.status !== 'SCHEDULED') throw new HttpError(409, 'Only SCHEDULED pickups can start a route');
-    await db.query(`UPDATE pickups SET status='EN_ROUTE', collector_id=$1 WHERE id=$2`, [req.user.id, pickup.id]);
+    const { rows: started } = await db.query(
+      `UPDATE pickups SET status='EN_ROUTE', collector_id=$1
+        WHERE id=$2 AND status='SCHEDULED' AND admin_removed_at IS NULL RETURNING id`,
+      [req.user.id, pickup.id]
+    );
+    if (!started[0]) throw new HttpError(409, 'This pickup is no longer available');
     const { rows: c } = await db.query('SELECT full_name FROM users WHERE id=$1', [req.user.id]);
     await db.query('INSERT INTO notifications (user_id, message) VALUES ($1,$2)',
       [pickup.user_id, `Your collector today is ${c[0].full_name || 'a collector'} - ${req.collector.badge_id} - Verified`]);

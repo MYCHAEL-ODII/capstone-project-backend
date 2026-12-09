@@ -112,6 +112,7 @@ router.post('/google', ah(async (req, res) => {
   const requestedRole = String(role || '').trim().toUpperCase();
 
   if (user?.role === 'ADMIN') throw new HttpError(403, 'Admin accounts must sign in through the admin portal');
+  if (user?.is_suspended) throw new HttpError(403, 'Account suspended. Contact support.');
   if (requestedRole && !SELF_SERVICE_ROLES.includes(requestedRole)) {
     throw new HttpError(400, 'role must be HOUSEHOLD, ESTATE or COLLECTOR');
   }
@@ -214,6 +215,7 @@ router.post('/login', ah(async (req, res) => {
   if (!user?.password_hash || !(await verifyPassword(password, user.password_hash)))
     throw new HttpError(401, 'Email/phone or password is incorrect');
 
+  if (user.is_suspended) throw new HttpError(403, 'Account suspended. Contact support.');
   if (user.role === 'ADMIN') throw new HttpError(403, 'Admin accounts must sign in through the admin portal');
   if (expectedRole && !SELF_SERVICE_ROLES.includes(expectedRole)) throw new HttpError(400, 'Unsupported sign-in role');
   const activeRole = expectedRole || user.role;

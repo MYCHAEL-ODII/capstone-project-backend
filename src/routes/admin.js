@@ -7,6 +7,101 @@ const pickupEvidenceStorage = require('../services/pickup-evidence-storage');
 
 router.use(authenticate, requireRole('ADMIN'));
 
+// GET /admin/users - list customer and collector accounts for Admin review.
+router.get('/users', ah(async (req, res) => {
+  const limit = Math.max(1, Math.min(100, Number.parseInt(req.query.limit, 10) || 100));
+  const { rows } = await db.query(
+    `SELECT id, role, account_roles, full_name, email, phone, is_suspended,
+            suspended_at, suspension_reason, created_at
+       FROM users WHERE role <> 'ADMIN'
+      ORDER BY created_at DESC LIMIT $1`, [limit]
+  );
+  res.json({ users: rows });
+}));
+
+// GET /admin/moderation/history - recent account and pickup actions.
+router.get('/moderation/history', ah(async (req, res) => {
+  const limit = Math.max(1, Math.min(100, Number.parseInt(req.query.limit, 10) || 50));
+  const { rows } = await db.query(
+    `SELECT h.id, h.entity_type, h.target_id, h.action, h.reason, h.created_at,
+            a.full_name AS admin_name,
+            COALESCE(u.full_name, u.email, p.id::text) AS target_label
+       FROM admin_action_history h
+       JOIN users a ON a.id=h.admin_user_id
+       LEFT JOIN users u ON h.entity_type='USER' AND u.id=h.target_id
+       LEFT JOIN pickups p ON h.entity_type='PICKUP' AND p.id=h.target_id
+      ORDER BY h.created_at DESC LIMIT $1`, [limit]
+  );
+  res.json({ history: rows });
+}));
+
+// PATCH /admin/users/:id/suspension - reversible suspension; Admin accounts are protected.
+router.patch('/users/:id/suspension', ah(async (req, res) => {
+  const suspended = req.body.is_suspended;
+  const reason = String(req.body.reason || '').trim();
+  if (typeof suspended !== 'boolean') throw new HttpError(400, 'is_suspended must be true or false');
+  if (suspended && (reason.length < 5 || reason.length > 500))
+    throw new HttpError(400, 'Provide a suspension reason between 5 and 500 characters');
+  if (req.params.id === req.user.id) throw new HttpError(400, 'You cannot suspend your own admin account');
+
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query('SELECT id, role, is_suspended FROM users WHERE id=$1 FOR UPDATE', [req.params.id]);
+    const target = rows[0];
+    if (!target) throw new HttpError(404, 'Account not found');
+    if (target.role === 'ADMIN') throw new HttpError(403, 'Admin accounts cannot be suspended here');
+    if (target.is_suspended === suspended) throw new HttpError(409, suspended ? 'Account is already suspended' : 'Account is not suspended');
+    await client.query(
+      `UPDATE users SET is_suspended=$1, suspended_at=CASE WHEN $1 THEN now() ELSE NULL END,
+              suspended_by=CASE WHEN $1 THEN $2 ELSE NULL END,
+              suspension_reason=CASE WHEN $1 THEN $3 ELSE NULL END WHERE id=$4`,
+      [suspended, req.user.id, suspended ? reason : null, target.id]
+    );
+    await client.query(
+      `INSERT INTO admin_action_history (admin_user_id, entity_type, target_id, action, reason)
+       VALUES ($1,'USER',$2,$3,$4)`,
+      [req.user.id, target.id, suspended ? 'SUSPEND' : 'RESTORE', suspended ? reason : 'Account restored']
+    );
+    await client.query('COMMIT');
+    res.json({ user_id: target.id, is_suspended: suspended });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally { client.release(); }
+}));
+
+// DELETE /admin/pickups/:id - soft-remove only a scheduled pickup that has not started.
+router.delete('/pickups/:id', ah(async (req, res) => {
+  const reason = String(req.body.reason || '').trim();
+  if (reason.length < 5 || reason.length > 500)
+    throw new HttpError(400, 'Provide a removal reason between 5 and 500 characters');
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query(
+      'SELECT id, status, admin_removed_at FROM pickups WHERE id=$1 FOR UPDATE', [req.params.id]
+    );
+    const pickup = rows[0];
+    if (!pickup) throw new HttpError(404, 'Pickup not found');
+    if (pickup.admin_removed_at) throw new HttpError(409, 'Pickup has already been removed');
+    if (pickup.status !== 'SCHEDULED') throw new HttpError(409, 'Only scheduled pickups that have not started can be removed');
+    await client.query(
+      'UPDATE pickups SET admin_removed_at=now(), admin_removed_by=$1, admin_removal_reason=$2 WHERE id=$3',
+      [req.user.id, reason, pickup.id]
+    );
+    await client.query(
+      `INSERT INTO admin_action_history (admin_user_id, entity_type, target_id, action, reason)
+       VALUES ($1,'PICKUP',$2,'REMOVE_PICKUP',$3)`, [req.user.id, pickup.id, reason]
+    );
+    await client.query('COMMIT');
+    res.json({ pickup_id: pickup.id, removed: true });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally { client.release(); }
+}));
+
 function verificationSchemaError(error, action) {
   if (['42703', '42P01'].includes(error?.code)) {
     return new HttpError(503, `Collector ${action} is unavailable because its database setup is incomplete. Apply the collector KYC, badge-sequence, and verification-history migrations, then retry.`);
@@ -191,6 +286,7 @@ router.get('/pickups/history', ah(async (req, res) => {
     db.query(
       `SELECT p.id AS pickup_id, p.scheduled_date, p.status, p.materials,
               p.total_kg, p.total_payout, p.confirmation_status,
+              p.admin_removed_at, p.admin_removal_reason,
               h.full_name AS household_name, h.email AS household_email,
               c.full_name AS collector_name
          FROM pickups p

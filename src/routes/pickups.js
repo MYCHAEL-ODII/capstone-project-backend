@@ -17,7 +17,7 @@ router.get('/dashboard', ah(async (req, res) => {
        FROM pickups p
        LEFT JOIN users u ON u.id = p.collector_id
        LEFT JOIN collector_profiles c ON c.user_id = p.collector_id
-       WHERE p.user_id=$1 AND p.status IN ('SCHEDULED','EN_ROUTE','ARRIVED')
+       WHERE p.user_id=$1 AND p.admin_removed_at IS NULL AND p.status IN ('SCHEDULED','EN_ROUTE','ARRIVED')
        ORDER BY p.scheduled_date ASC LIMIT 1`, [uid]),
     db.query(
       `SELECT id, pickup_type, scheduled_date, status, total_kg, total_payout, confirmation_status
@@ -47,12 +47,12 @@ router.get('/history', ah(async (req, res) => {
     db.query(
       `SELECT id AS pickup_id, pickup_type, scheduled_date, status, materials,
               total_kg, total_payout, confirmation_status
-         FROM pickups WHERE user_id=$1
+         FROM pickups WHERE user_id=$1 AND admin_removed_at IS NULL
         ORDER BY scheduled_date DESC
         LIMIT $2 OFFSET $3`,
       [req.user.id, limit, (page - 1) * limit]
     ),
-    db.query('SELECT COUNT(*)::int AS total FROM pickups WHERE user_id=$1', [req.user.id])
+    db.query('SELECT COUNT(*)::int AS total FROM pickups WHERE user_id=$1 AND admin_removed_at IS NULL', [req.user.id])
   ]);
   res.json({ history: history.rows, page, page_size: limit, total: count.rows[0].total });
 }));
@@ -78,7 +78,8 @@ router.post('/one-off', ah(async (req, res) => {
 // PATCH /pickups/:id/skip  (FR-03) - skips one slot
 router.patch('/:id/skip', ah(async (req, res) => {
   const { rows } = await db.query(
-    `UPDATE pickups SET status='SKIPPED' WHERE id=$1 AND user_id=$2 AND status='SCHEDULED' RETURNING *`,
+    `UPDATE pickups SET status='SKIPPED' WHERE id=$1 AND user_id=$2 AND status='SCHEDULED'
+       AND admin_removed_at IS NULL RETURNING *`,
     [req.params.id, req.user.id]
   );
   if (!rows[0]) throw new HttpError(404, 'No scheduled pickup found with that id');

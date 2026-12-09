@@ -9,7 +9,13 @@ function authenticate(req, res, next) {
   if (!token) return next(new HttpError(401, 'Missing token. Send Authorization: Bearer <JWT>'));
   try {
     req.user = jwt.verify(token, process.env.JWT_SECRET); // { id, role }
-    next();
+    db.query('SELECT is_suspended FROM users WHERE id=$1', [req.user.id])
+      .then(({ rows }) => {
+        if (!rows[0]) return next(new HttpError(401, 'Account no longer exists'));
+        if (rows[0].is_suspended) return next(new HttpError(403, 'Account suspended. Contact support.'));
+        next();
+      })
+      .catch(next);
   } catch {
     next(new HttpError(401, 'Invalid or expired token'));
   }

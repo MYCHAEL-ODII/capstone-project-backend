@@ -67,8 +67,8 @@ router.post('/collectors/kyc/files/:kind', express.raw({
 }), ah(async (req, res) => {
   const kind = req.params.kind;
   if (!['id-document', 'selfie', 'vehicle'].includes(kind)) throw new HttpError(400, 'kind must be id-document, selfie or vehicle');
-  const { rows } = await db.query('SELECT phone_verified FROM users WHERE id=$1', [req.user.id]);
-  if (!rows[0] || !rows[0].phone_verified) throw new HttpError(403, 'Verify your phone before uploading collector KYC files');
+  const { rows } = await db.query('SELECT phone FROM users WHERE id=$1', [req.user.id]);
+  if (!rows[0]?.phone) throw new HttpError(400, 'Add a phone number to your account before uploading collector KYC files');
   const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
   const objectPath = await collectorKycStorage.upload(req.user.id, kind, contentType, req.body);
   res.status(201).json({ path: objectPath });
@@ -91,8 +91,8 @@ router.post('/collectors/kyc', ah(async (req, res) => {
     throw new HttpError(400, 'Choose a supported identity document type');
   }
 
-  const { rows: u } = await db.query('SELECT phone_verified FROM users WHERE id=$1', [req.user.id]);
-  if (!u[0] || !u[0].phone_verified) throw new HttpError(400, 'Verify your phone with OTP first (POST /auth/otp/verify)');
+  const { rows: u } = await db.query('SELECT phone FROM users WHERE id=$1', [req.user.id]);
+  if (!u[0]?.phone) throw new HttpError(400, 'Add a phone number to your account before submitting collector KYC');
 
   await db.query(
     `INSERT INTO collector_profiles (user_id, kyc_status, nin_number, id_doc_type, id_doc_url, live_selfie_url,

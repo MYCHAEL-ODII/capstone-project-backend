@@ -38,7 +38,7 @@ router.get('/collectors/pending', ah(async (req, res) => {
   let rows;
   try {
     ({ rows } = await db.query(
-      `SELECT u.id, u.full_name, u.email, u.phone, u.address, c.nin_number, c.id_doc_type, c.id_doc_url,
+      `SELECT u.id, u.full_name, u.email, u.phone, u.phone_verified, u.address, c.nin_number, c.id_doc_type, c.id_doc_url,
               c.live_selfie_url, c.vehicle_plate_number, c.vehicle_photo_path,
               c.guarantor_name, c.guarantor_phone, c.guarantor_relationship
        FROM collector_profiles c JOIN users u ON u.id = c.user_id

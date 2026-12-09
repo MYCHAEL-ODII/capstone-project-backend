@@ -3,6 +3,7 @@ const db = require('../db');
 const { MATERIALS, CURRENCY, formatNaira, HttpError, ah } = require('../utils');
 const { authenticate, requireRole } = require('../middleware/auth');
 const collectorKycStorage = require('../services/collector-kyc-storage');
+const pickupEvidenceStorage = require('../services/pickup-evidence-storage');
 
 router.use(authenticate, requireRole('ADMIN'));
 
@@ -69,25 +70,28 @@ router.patch('/collectors/:id/verify', ah(async (req, res) => {
 
 // GET /admin/overview  (FR-07c) daily totals + disputes
 router.get('/overview', ah(async (req, res) => {
-  const [totals, disputes] = await Promise.all([
-    db.query(
-      `SELECT COUNT(*)::int AS today_pickups, COALESCE(SUM(total_kg),0)::float AS today_kg,
-              COALESCE(SUM(total_payout),0)::int AS today_payouts
-       FROM pickups
-       WHERE status IN ('COMPLETED','DISPUTED') AND (scheduled_date AT TIME ZONE 'UTC')::date = (now() AT TIME ZONE 'UTC')::date`),
-    listDisputes(),
-  ]);
- const t = totals.rows[0];
-res.json({ ...t, currency: CURRENCY, today_payouts_formatted: formatNaira(t.today_payouts), disputes });
+  const { rows } = await db.query(
+    `SELECT COUNT(*)::int AS today_pickups, COALESCE(SUM(total_kg),0)::float AS today_kg,
+            COALESCE(SUM(total_payout),0)::int AS today_payouts
+     FROM pickups
+     WHERE status IN ('COMPLETED','DISPUTED') AND (scheduled_date AT TIME ZONE 'UTC')::date = (now() AT TIME ZONE 'UTC')::date`);
+  const totals = rows[0];
+  res.json({ ...totals, currency: CURRENCY, today_payouts_formatted: formatNaira(totals.today_payouts) });
 }));
 
 function listDisputes() {
   return db.query(
     `SELECT d.id, d.pickup_id, d.reason, d.admin_resolution, d.adjusted_payout, d.created_at,
-            p.weights_json, p.total_kg, p.total_payout, p.scale_photo_url, p.householder_present, p.collector_id
+            p.weights_json, p.total_kg, p.total_payout, p.scale_photo_url, p.scale_photo_path,
+            p.householder_present, p.collector_id
      FROM disputes d JOIN pickups p ON p.id = d.pickup_id
      ORDER BY (d.admin_resolution='PENDING') DESC, d.created_at DESC`
-  ).then((r) => r.rows);
+  ).then(({ rows }) => Promise.all(rows.map(async (dispute) => ({
+    ...dispute,
+    scale_photo_url: pickupEvidenceStorage.ownedPath(dispute.collector_id, dispute.pickup_id, dispute.scale_photo_path)
+      ? await pickupEvidenceStorage.createSignedUrl(dispute.scale_photo_path)
+      : (/^https:\/\//i.test(dispute.scale_photo_url || '') ? dispute.scale_photo_url : null)
+  }))));
 }
 
 // GET /admin/disputes

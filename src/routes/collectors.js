@@ -5,6 +5,7 @@ const { MATERIALS, CURRENCY, formatNaira, HttpError, ah } = require('../utils');
 const { authenticate, requireRole, requireApprovedCollector } = require('../middleware/auth');
 const { scheduleNext } = require('../services/scheduling');
 const collectorKycStorage = require('../services/collector-kyc-storage');
+const pickupEvidenceStorage = require('../services/pickup-evidence-storage');
 
 router.use(authenticate, requireRole('COLLECTOR'));
 
@@ -22,6 +23,22 @@ router.get('/collectors/profile', ah(async (req, res) => {
     kyc_status: rows[0].kyc_status || 'NOT_SUBMITTED',
     badge_id: rows[0].badge_id || null
   });
+}));
+
+// GET /collector/summary - live collector activity from completed database records
+router.get('/collector/summary', requireApprovedCollector, ah(async (req, res) => {
+  const [totals, recent] = await Promise.all([
+    db.query(
+      `SELECT COUNT(*) FILTER (WHERE status IN ('COMPLETED','DISPUTED'))::int AS completed_pickups,
+              COALESCE(SUM(total_kg) FILTER (WHERE status IN ('COMPLETED','DISPUTED')),0)::float AS collected_kg,
+              COUNT(*) FILTER (WHERE status IN ('SCHEDULED','EN_ROUTE','ARRIVED'))::int AS open_pickups
+       FROM pickups WHERE collector_id=$1`, [req.user.id]),
+    db.query(
+      `SELECT id AS pickup_id, scheduled_date, status, total_kg
+       FROM pickups WHERE collector_id=$1 AND status IN ('COMPLETED','DISPUTED')
+       ORDER BY scheduled_date DESC LIMIT 5`, [req.user.id])
+  ]);
+  res.json({ ...totals.rows[0], recent: recent.rows });
 }));
 
 // POST /collectors/kyc  (FR-01)
@@ -111,12 +128,28 @@ router.patch('/collector/pickups/:id/status', requireApprovedCollector, ah(async
   res.json({ status, notification_sent: true });
 }));
 
+// POST /collector/pickups/:id/scale-photo - private photo upload for a live arrived job
+router.post('/collector/pickups/:id/scale-photo', requireApprovedCollector, express.raw({
+  type: ['image/jpeg', 'image/png', 'image/webp'],
+  limit: pickupEvidenceStorage.MAX_FILE_BYTES
+}), ah(async (req, res) => {
+  const { rows } = await db.query('SELECT status, collector_id FROM pickups WHERE id=$1', [req.params.id]);
+  const pickup = rows[0];
+  if (!pickup) throw new HttpError(404, 'Pickup not found');
+  if (pickup.status !== 'ARRIVED' || pickup.collector_id !== req.user.id) {
+    throw new HttpError(409, 'Scale photos can only be uploaded for your arrived pickup');
+  }
+  const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  const path = await pickupEvidenceStorage.upload(req.user.id, req.params.id, contentType, req.body);
+  res.status(201).json({ path });
+}));
+
 // POST /collector/pickups/:id/weigh  (FR-05 + FR-06) - weigh and instantly credit wallet
 router.post('/collector/pickups/:id/weigh', requireApprovedCollector, ah(async (req, res) => {
-  const { householder_present, scale_photo_url, weights } = req.body;
+  const { householder_present, scale_photo_path, weights } = req.body;
   if (typeof householder_present !== 'boolean') throw new HttpError(400, 'householder_present must be true or false');
-  if (!householder_present && !scale_photo_url)
-    throw new HttpError(400, 'scale_photo_url is required when the householder is absent');
+  if (!householder_present && !scale_photo_path)
+    throw new HttpError(400, 'Upload a scale photo when the householder is absent');
   if (!weights || typeof weights !== 'object' || !Object.keys(weights).length)
     throw new HttpError(400, 'weights is required, e.g. {"PET":5.2,"CANS":1.5}');
   for (const [m, kg] of Object.entries(weights)) {
@@ -132,6 +165,9 @@ router.post('/collector/pickups/:id/weigh', requireApprovedCollector, ah(async (
     if (!pickup) throw new HttpError(404, 'Pickup not found');
     if (pickup.status !== 'ARRIVED' || pickup.collector_id !== req.user.id)
       throw new HttpError(409, 'Pickup must be ARRIVED and assigned to you before weighing');
+    if (scale_photo_path && !pickupEvidenceStorage.ownedPath(req.user.id, pickup.id, scale_photo_path)) {
+      throw new HttpError(400, 'Scale photo must be uploaded for this pickup');
+    }
 
     const { rows: rateRows } = await client.query('SELECT material, rate_per_kg FROM material_rates');
     const rateOf = Object.fromEntries(rateRows.map((r) => [r.material, r.rate_per_kg]));
@@ -144,9 +180,9 @@ router.post('/collector/pickups/:id/weigh', requireApprovedCollector, ah(async (
     totalKg = Math.round(totalKg * 100) / 100;
 
     await client.query(
-      `UPDATE pickups SET status='COMPLETED', householder_present=$1, scale_photo_url=$2, weights_json=$3,
+      `UPDATE pickups SET status='COMPLETED', householder_present=$1, scale_photo_path=$2, weights_json=$3,
          total_kg=$4, total_payout=$5 WHERE id=$6`,
-      [householder_present, scale_photo_url || null, JSON.stringify(weights), totalKg, totalPayout, pickup.id]
+      [householder_present, scale_photo_path || null, JSON.stringify(weights), totalKg, totalPayout, pickup.id]
     );
     await client.query('UPDATE users SET wallet_balance = wallet_balance + $1 WHERE id=$2', [totalPayout, pickup.user_id]);
     await client.query(`INSERT INTO wallet_transactions (user_id, pickup_id, amount, type) VALUES ($1,$2,$3,'PICKUP_CREDIT')`,

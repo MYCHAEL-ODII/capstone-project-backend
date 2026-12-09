@@ -7,6 +7,13 @@ const pickupEvidenceStorage = require('../services/pickup-evidence-storage');
 
 router.use(authenticate, requireRole('ADMIN'));
 
+function verificationSchemaError(error, action) {
+  if (['42703', '42P01'].includes(error?.code)) {
+    return new HttpError(503, `Collector ${action} is unavailable because its database setup is incomplete. Apply the collector KYC and badge-sequence migrations, then retry.`);
+  }
+  return error;
+}
+
 // PATCH /admin/rates  (FR-07b)
 router.patch('/rates', ah(async (req, res) => {
   const { rates } = req.body;
@@ -28,13 +35,16 @@ router.patch('/rates', ah(async (req, res) => {
 
 // GET /admin/collectors/pending  (FR-07a)
 router.get('/collectors/pending', ah(async (req, res) => {
-  const { rows } = await db.query(
-    `SELECT u.id, u.full_name, u.email, u.phone, u.address, c.nin_number, c.id_doc_type, c.id_doc_url,
-            c.live_selfie_url, c.vehicle_plate_number, c.vehicle_photo_path,
-            c.guarantor_name, c.guarantor_phone, c.guarantor_relationship
-     FROM collector_profiles c JOIN users u ON u.id = c.user_id
-     WHERE c.kyc_status='PENDING' ORDER BY u.created_at`
-  );
+  let rows;
+  try {
+    ({ rows } = await db.query(
+      `SELECT u.id, u.full_name, u.email, u.phone, u.address, c.nin_number, c.id_doc_type, c.id_doc_url,
+              c.live_selfie_url, c.vehicle_plate_number, c.vehicle_photo_path,
+              c.guarantor_name, c.guarantor_phone, c.guarantor_relationship
+       FROM collector_profiles c JOIN users u ON u.id = c.user_id
+       WHERE c.kyc_status='PENDING' ORDER BY u.created_at`
+    ));
+  } catch (error) { throw verificationSchemaError(error, 'review'); }
   const pending_collectors = await Promise.all(rows.map(async (collector) => ({
     ...collector,
     id_doc_url: collectorKycStorage.ownedPath(collector.id, 'id-document', collector.id_doc_url)
@@ -57,13 +67,16 @@ router.patch('/collectors/:id/verify', ah(async (req, res) => {
     if (!rowCount) throw new HttpError(404, 'Collector KYC not found');
     return res.json({ kyc_status: 'REJECTED' });
   }
-  const { rows } = await db.query(
-    `UPDATE collector_profiles
-     SET kyc_status='APPROVED', verified_at=now(),
-         badge_id = COALESCE(badge_id, 'RC-' || lpad(nextval('badge_seq')::text, 3, '0'))
-     WHERE user_id=$1 RETURNING kyc_status, badge_id`,
-    [req.params.id]
-  );
+  let rows;
+  try {
+    ({ rows } = await db.query(
+      `UPDATE collector_profiles
+       SET kyc_status='APPROVED', verified_at=now(),
+           badge_id = COALESCE(badge_id, 'RC-' || lpad(nextval('public.badge_seq')::text, 3, '0'))
+       WHERE user_id=$1 RETURNING kyc_status, badge_id`,
+      [req.params.id]
+    ));
+  } catch (error) { throw verificationSchemaError(error, 'approval'); }
   if (!rows[0]) throw new HttpError(404, 'Collector KYC not found');
   res.json(rows[0]);
 }));

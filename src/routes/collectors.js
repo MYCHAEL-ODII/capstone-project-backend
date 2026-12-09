@@ -41,6 +41,25 @@ router.get('/collector/summary', requireApprovedCollector, ah(async (req, res) =
   res.json({ ...totals.rows[0], recent: recent.rows });
 }));
 
+// GET /collector/history - full pickup activity for the signed-in collector
+router.get('/collector/history', ah(async (req, res) => {
+  const page = Math.max(1, Math.min(10000, Number.parseInt(req.query.page, 10) || 1));
+  const limit = 50;
+  const { rows } = await db.query(
+    `SELECT id AS pickup_id, scheduled_date, status, materials, total_kg, total_payout,
+            confirmation_status, householder_present
+       FROM pickups
+      WHERE collector_id=$1
+      ORDER BY scheduled_date DESC
+      LIMIT $2 OFFSET $3`,
+    [req.user.id, limit, (page - 1) * limit]
+  );
+  const { rows: countRows } = await db.query(
+    'SELECT COUNT(*)::int AS total FROM pickups WHERE collector_id=$1', [req.user.id]
+  );
+  res.json({ history: rows, page, page_size: limit, total: countRows[0].total });
+}));
+
 // POST /collectors/kyc  (FR-01)
 router.post('/collectors/kyc/files/:kind', express.raw({
   type: ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'],

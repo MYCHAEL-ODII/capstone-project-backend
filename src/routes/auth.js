@@ -6,6 +6,7 @@ const { OAuth2Client } = require('google-auth-library');
 const db = require('../db');
 const { HttpError, ah } = require('../utils');
 const { authenticate, requireRole } = require('../middleware/auth');
+const passwordResetEmail = require('../services/password-reset-email');
 
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 const scrypt = promisify(crypto.scrypt);
@@ -157,6 +158,74 @@ router.post('/login', ah(async (req, res) => {
     throw new HttpError(403, 'This email is already registered under another role—please use a different email.');
 
   res.json({ token: issueToken(user), user: publicUser(user), is_new_user: false });
+}));
+
+// POST /auth/password/reset-request (Public) - sends a short-lived link for non-admin accounts.
+router.post('/password/reset-request', ah(async (req, res) => {
+  const email = String(req.body.email || '').trim().toLowerCase();
+  if (email.length > 254 || !validEmail(email)) throw new HttpError(400, 'Enter a valid email address');
+  passwordResetEmail.assertConfigured();
+
+  const { rows } = await db.query(
+    `SELECT id, role FROM users WHERE lower(email)=$1 AND role IN ('HOUSEHOLD','ESTATE','COLLECTOR') LIMIT 1`,
+    [email]
+  );
+  const user = rows[0];
+  if (user) {
+    const recent = await db.query(
+      `SELECT 1 FROM password_reset_tokens WHERE user_id=$1 AND created_at > now() - interval '60 seconds' LIMIT 1`,
+      [user.id]
+    );
+    if (!recent.rowCount) {
+      const token = crypto.randomBytes(32).toString('base64url');
+      const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+      await db.query('DELETE FROM password_reset_tokens WHERE user_id=$1', [user.id]);
+      await db.query(
+        `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at)
+         VALUES ($1,$2,now() + interval '30 minutes')`, [user.id, tokenHash]
+      );
+      try {
+        await passwordResetEmail.send(email, token);
+      } catch (error) {
+        await db.query('DELETE FROM password_reset_tokens WHERE user_id=$1 AND token_hash=$2', [user.id, tokenHash]);
+        throw error;
+      }
+    }
+  }
+  res.status(202).json({ message: 'If an eligible account exists, a password reset link will be sent to its email address.' });
+}));
+
+// POST /auth/password/reset (Public) - consume a one-time link for non-admin accounts.
+router.post('/password/reset', ah(async (req, res) => {
+  const token = String(req.body.token || '');
+  const newPassword = String(req.body.new_password || '');
+  if (!/^[A-Za-z0-9_-]{40,60}$/.test(token)) throw new HttpError(400, 'This reset link is invalid or expired. Request a new one.');
+  if (newPassword.length < 8 || newPassword.length > 128)
+    throw new HttpError(400, 'New password must be between 8 and 128 characters');
+
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  const passwordHash = await hashPassword(newPassword);
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query(
+      `SELECT t.user_id, u.role FROM password_reset_tokens t
+       JOIN users u ON u.id=t.user_id
+       WHERE t.token_hash=$1 AND t.consumed_at IS NULL AND t.expires_at > now()
+         AND u.role IN ('HOUSEHOLD','ESTATE','COLLECTOR')
+       FOR UPDATE OF t, u`, [tokenHash]
+    );
+    if (!rows[0]) throw new HttpError(400, 'This reset link is invalid or expired. Request a new one.');
+    await client.query('UPDATE users SET password_hash=$1 WHERE id=$2', [passwordHash, rows[0].user_id]);
+    await client.query('DELETE FROM password_reset_tokens WHERE user_id=$1', [rows[0].user_id]);
+    await client.query('COMMIT');
+    res.json({ password_reset: true });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
 }));
 
 // POST /auth/admin/login (Public) - dedicated administrator sign-in

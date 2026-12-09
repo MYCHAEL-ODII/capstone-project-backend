@@ -79,6 +79,28 @@ router.get('/overview', ah(async (req, res) => {
   res.json({ ...totals, currency: CURRENCY, today_payouts_formatted: formatNaira(totals.today_payouts) });
 }));
 
+// GET /admin/pickups/history - platform pickup history for administration
+router.get('/pickups/history', ah(async (req, res) => {
+  const page = Math.max(1, Math.min(10000, Number.parseInt(req.query.page, 10) || 1));
+  const limit = 50;
+  const [history, count] = await Promise.all([
+    db.query(
+      `SELECT p.id AS pickup_id, p.scheduled_date, p.status, p.materials,
+              p.total_kg, p.total_payout, p.confirmation_status,
+              h.full_name AS household_name, h.email AS household_email,
+              c.full_name AS collector_name
+         FROM pickups p
+         JOIN users h ON h.id=p.user_id
+         LEFT JOIN users c ON c.id=p.collector_id
+        ORDER BY p.scheduled_date DESC
+        LIMIT $1 OFFSET $2`,
+      [limit, (page - 1) * limit]
+    ),
+    db.query('SELECT COUNT(*)::int AS total FROM pickups')
+  ]);
+  res.json({ history: history.rows, page, page_size: limit, total: count.rows[0].total });
+}));
+
 function listDisputes() {
   return db.query(
     `SELECT d.id, d.pickup_id, d.reason, d.admin_resolution, d.adjusted_payout, d.created_at,

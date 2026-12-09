@@ -39,6 +39,24 @@ router.get('/dashboard', ah(async (req, res) => {
   });
 }));
 
+// GET /pickups/history - paginated history for the authenticated household or estate
+router.get('/history', ah(async (req, res) => {
+  const page = Math.max(1, Math.min(10000, Number.parseInt(req.query.page, 10) || 1));
+  const limit = 50;
+  const [history, count] = await Promise.all([
+    db.query(
+      `SELECT id AS pickup_id, pickup_type, scheduled_date, status, materials,
+              total_kg, total_payout, confirmation_status
+         FROM pickups WHERE user_id=$1
+        ORDER BY scheduled_date DESC
+        LIMIT $2 OFFSET $3`,
+      [req.user.id, limit, (page - 1) * limit]
+    ),
+    db.query('SELECT COUNT(*)::int AS total FROM pickups WHERE user_id=$1', [req.user.id])
+  ]);
+  res.json({ history: history.rows, page, page_size: limit, total: count.rows[0].total });
+}));
+
 // POST /pickups/one-off  (FR-03)
 router.post('/one-off', ah(async (req, res) => {
   const { materials, scheduled_date, load_photo_url } = req.body;

@@ -44,7 +44,7 @@ async function addSharedHomeRole(user, requestedRole) {
     : [user.role];
   if (currentRoles.includes(requestedRole)) return { user, isNewRole: false };
   if (!SHARED_HOME_ROLES.has(user.role) || !SHARED_HOME_ROLES.has(requestedRole)) {
-    throw new HttpError(403, 'This account cannot use the selected role.');
+    throw new HttpError(403, 'This email is already registered under another role—please use a different email.');
   }
   const { rows } = await db.query(
     `UPDATE users

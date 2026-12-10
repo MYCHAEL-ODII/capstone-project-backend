@@ -6,6 +6,8 @@ const collectorKycStorage = require('../services/collector-kyc-storage');
 const pickupEvidenceStorage = require('../services/pickup-evidence-storage');
 const profileStorage = require('../services/profile-storage');
 
+const userKycStorage = require('../services/user-kyc-storage');
+
 router.use(authenticate, requireRole('ADMIN'));
 
 // GET /admin/users - list customer and collector accounts for Admin review.
@@ -79,6 +81,7 @@ router.delete('/users/:id/purge', ah(async (req, res) => {
 
   const client = await db.pool.connect();
   let account;
+  let householdKycFiles = [];
   let kycFiles = [];
   let scaleFiles = [];
   try {
@@ -128,6 +131,14 @@ router.delete('/users/:id/purge', ah(async (req, res) => {
       await client.query('DELETE FROM wallet_transactions WHERE user_id=$1', [account.id]);
     }
 
+const { rows: householdKycRows } = await client.query(
+      'SELECT id_doc_path, live_selfie_path FROM user_kyc_verifications WHERE user_id=$1', [account.id]
+    );
+    for (const submission of householdKycRows) {
+      if (userKycStorage.ownedPath(account.id, 'id-document', submission.id_doc_path)) householdKycFiles.push(submission.id_doc_path);
+      if (userKycStorage.ownedPath(account.id, 'selfie', submission.live_selfie_path)) householdKycFiles.push(submission.live_selfie_path);
+    }
+
     const { rows: profiles } = await client.query(
       `SELECT id_doc_url, live_selfie_url, vehicle_photo_path FROM collector_profiles WHERE user_id=$1`, [account.id]
     );
@@ -163,6 +174,7 @@ router.delete('/users/:id/purge', ah(async (req, res) => {
     else storageCleanupComplete = false;
   }
   if (kycFiles.length) cleanup.push(collectorKycStorage.remove(kycFiles));
+  if (householdKycFiles.length) cleanup.push(userKycStorage.remove(householdKycFiles));
   if (scaleFiles.length) cleanup.push(pickupEvidenceStorage.remove(scaleFiles));
   const cleanupResults = await Promise.allSettled(cleanup);
   if (cleanupResults.some((result) => result.status === 'rejected')) {
@@ -593,6 +605,98 @@ router.patch('/disputes/:id/resolve', ah(async (req, res) => {
   } catch (e) {
     await client.query('ROLLBACK');
     throw e;
+  } finally {
+    client.release();
+  }
+}));
+
+// Household/Estate KYC queue and manual review routes. These are inserted into src/routes/admin.js.
+
+// GET /admin/user-kyc/pending - manual identity review queue for Household/Estate accounts.
+router.get('/user-kyc/pending', ah(async (req, res) => {
+  const { rows } = await db.query(
+    `SELECT k.user_id, u.role, u.full_name, u.email, k.legal_name, k.date_of_birth,
+            k.nin_number, k.id_doc_type, k.id_doc_path, k.live_selfie_path,
+            k.status, k.review_reason, k.submitted_at, k.revision
+       FROM user_kyc_verifications k
+       JOIN users u ON u.id=k.user_id
+      WHERE k.status='PENDING'
+      ORDER BY k.submitted_at ASC`
+  );
+  const submissions = await Promise.all(rows.map(async (item) => {
+    let id_doc_url = null;
+    let live_selfie_url = null;
+    try {
+      if (userKycStorage.ownedPath(item.user_id, 'id-document', item.id_doc_path)) {
+        id_doc_url = await userKycStorage.createSignedUrl(item.id_doc_path);
+      }
+      if (userKycStorage.ownedPath(item.user_id, 'selfie', item.live_selfie_path)) {
+        live_selfie_url = await userKycStorage.createSignedUrl(item.live_selfie_path);
+      }
+    } catch (error) {
+      console.error('[admin/user-kyc/pending] Could not sign identity evidence', { status: error.status || 503 });
+    }
+    const { id_doc_path, live_selfie_path, ...safeItem } = item;
+    return { ...safeItem, id_doc_url, live_selfie_url, evidence_available: Boolean(id_doc_url && live_selfie_url) };
+  }));
+  res.json({ submissions });
+}));
+
+// PATCH /admin/user-kyc/:id/review - approve, reject, or request corrected evidence.
+router.patch('/user-kyc/:id/review', ah(async (req, res) => {
+  const { action } = req.body || {};
+  const reason = String(req.body?.reason || '').trim();
+  if (!['APPROVE', 'REJECT', 'REQUEST_CHANGES'].includes(action)) {
+    throw new HttpError(400, 'action must be APPROVE, REJECT or REQUEST_CHANGES');
+  }
+  if (['REJECT', 'REQUEST_CHANGES'].includes(action) && (reason.length < 5 || reason.length > 500)) {
+    throw new HttpError(400, 'Provide a review reason between 5 and 500 characters');
+  }
+
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query(
+      `SELECT user_id, id_doc_path, live_selfie_path, revision, status
+         FROM user_kyc_verifications WHERE user_id=$1 FOR UPDATE`, [req.params.id]
+    );
+    const submission = rows[0];
+    if (!submission) throw new HttpError(404, 'Household/Estate KYC submission not found');
+    if (submission.status !== 'PENDING') throw new HttpError(409, 'This KYC submission is no longer awaiting review');
+
+    if (action === 'APPROVE') {
+      if (!userKycStorage.ownedPath(submission.user_id, 'id-document', submission.id_doc_path)
+          || !userKycStorage.ownedPath(submission.user_id, 'selfie', submission.live_selfie_path)) {
+        throw new HttpError(409, 'This KYC submission is missing its private verification files');
+      }
+      await Promise.all([
+        userKycStorage.createSignedUrl(submission.id_doc_path),
+        userKycStorage.createSignedUrl(submission.live_selfie_path),
+      ]);
+    }
+
+    const status = action === 'APPROVE' ? 'APPROVED' : action === 'REJECT' ? 'REJECTED' : 'CHANGES_REQUESTED';
+    const reviewReason = action === 'APPROVE' ? null : reason;
+    await client.query(
+      `UPDATE user_kyc_verifications
+          SET status=$1, review_reason=$2, reviewed_at=now(), reviewed_by=$3, updated_at=now()
+        WHERE user_id=$4`, [status, reviewReason, req.user.id, submission.user_id]
+    );
+    await client.query(
+      `INSERT INTO user_kyc_verification_history (user_id, admin_user_id, action, reason, revision)
+       VALUES ($1,$2,$3,$4,$5)`, [submission.user_id, req.user.id, status, reviewReason, submission.revision]
+    );
+    const message = status === 'APPROVED'
+      ? 'Your Household/Estate identity verification has been approved.'
+      : status === 'REJECTED'
+        ? `Your identity verification was declined. Admin note: ${reviewReason}`
+        : `Please update your identity verification and resubmit. Admin note: ${reviewReason}`;
+    await client.query('INSERT INTO notifications (user_id, message) VALUES ($1,$2)', [submission.user_id, message]);
+    await client.query('COMMIT');
+    res.json({ user_id: submission.user_id, status, review_reason: reviewReason, revision: submission.revision });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
   } finally {
     client.release();
   }

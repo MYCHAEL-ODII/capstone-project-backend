@@ -9,8 +9,10 @@ app.get('/', (req, res) => res.json({ app: 'RecycleConnect API', status: 'runnin
 app.get('/health', (req, res) => res.json({ ok: true }));
 
 app.use('/v1/auth', require('./routes/auth'));
+app.use('/v1/users/kyc', require('./routes/household-kyc'));
 app.use('/v1/users', require('./routes/users'));
 app.use('/v1/rates', require('./routes/rates'));
+app.use('/v1/pickups/one-off/photo', require('./routes/pickup-loads'));
 app.use('/v1/pickups', require('./routes/pickups'));
 app.use('/v1/admin', require('./routes/admin'));
 app.use('/v1', require('./routes/collectors')); // /collectors/kyc and /collector/...

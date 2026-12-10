@@ -6,6 +6,7 @@ const { authenticate, requireRole, requireApprovedCollector } = require('../midd
 const { scheduleNext } = require('../services/scheduling');
 const collectorKycStorage = require('../services/collector-kyc-storage');
 const pickupEvidenceStorage = require('../services/pickup-evidence-storage');
+const pickupLoadStorage = require('../services/pickup-load-storage');
 
 router.use(authenticate, requireRole('COLLECTOR'));
 
@@ -191,7 +192,9 @@ router.get('/collector/map-pins', requireApprovedCollector, ah(async (req, res) 
   const date = req.query.date || null;
   if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new HttpError(400, 'date must look like 2026-11-28');
   const { rows } = await db.query(
-    `SELECT p.id AS pickup_id, u.lat, u.lng, u.address, p.scheduled_date, p.status, p.materials, p.load_photo_url
+    `SELECT p.id AS pickup_id, p.user_id, COALESCE(p.pickup_lat,u.lat) AS lat,
+            COALESCE(p.pickup_lng,u.lng) AS lng, COALESCE(p.pickup_address,u.address) AS address,
+            p.pickup_instructions, p.scheduled_date, p.status, p.materials, p.load_photo_url
      FROM pickups p JOIN users u ON u.id = p.user_id
      WHERE p.admin_removed_at IS NULL AND p.status IN ('SCHEDULED','EN_ROUTE','ARRIVED')
        AND (p.collector_id IS NULL OR p.collector_id=$1)
@@ -199,7 +202,16 @@ router.get('/collector/map-pins', requireApprovedCollector, ah(async (req, res) 
      ORDER BY p.scheduled_date`,
     [req.user.id, date]
   );
-  res.json({ pins: rows });
+  const pins = await Promise.all(rows.map(async (pin) => {
+    let load_photo_url = pin.load_photo_url;
+    if (pickupLoadStorage.ownedPath(pin.user_id, load_photo_url)) {
+      try { load_photo_url = await pickupLoadStorage.createSignedUrl(load_photo_url); }
+      catch (error) { console.warn('[collector/map-pins] Could not sign one-off pickup photo', { status: error.status || 503 }); load_photo_url = null; }
+    }
+    const { user_id, ...safePin } = pin;
+    return { ...safePin, load_photo_url };
+  }));
+  res.json({ pins });
 }));
 
 // PATCH /collector/pickups/:id/status  (FR-04) EN_ROUTE then ARRIVED

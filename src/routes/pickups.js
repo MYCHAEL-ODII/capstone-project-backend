@@ -3,6 +3,7 @@ const db = require('../db');
 const { MATERIALS, CURRENCY, formatNaira, HttpError, ah } = require('../utils');
 const { authenticate, requireRole } = require('../middleware/auth');
 const { scheduleNext } = require('../services/scheduling');
+const pickupLoadStorage = require('../services/pickup-load-storage');
 
 router.use(authenticate, requireRole('HOUSEHOLD', 'ESTATE'));
 
@@ -59,18 +60,33 @@ router.get('/history', ah(async (req, res) => {
 
 // POST /pickups/one-off  (FR-03)
 router.post('/one-off', ah(async (req, res) => {
-  const { materials, scheduled_date, load_photo_url } = req.body;
+  const { materials, scheduled_date, load_photo_url, pickup_address, pickup_instructions, lat, lng } = req.body || {};
   if (!Array.isArray(materials) || !materials.length || materials.some((m) => !MATERIALS.includes(m)))
     throw new HttpError(400, `materials must be a non-empty list from: ${MATERIALS.join(', ')}`);
   const date = new Date(scheduled_date);
   if (!scheduled_date || isNaN(date) || date <= new Date())
     throw new HttpError(400, 'scheduled_date must be a valid future date');
-  if (!load_photo_url) throw new HttpError(400, 'load_photo_url is required');
+  if (typeof load_photo_url !== 'string' || !load_photo_url.trim()) throw new HttpError(400, 'load_photo_url is required');
+  const photoReference = load_photo_url.trim();
+  if (!pickupLoadStorage.ownedPath(req.user.id, photoReference) && !/^https:\/\//i.test(photoReference)) {
+    throw new HttpError(400, 'Upload the pickup photo before submitting the request');
+  }
+  const pickupAddress = String(pickup_address || '').trim();
+  const pickupInstructions = String(pickup_instructions || '').trim();
+  if (pickupAddress.length > 1000) throw new HttpError(400, 'pickup_address must be 1000 characters or fewer');
+  if (pickupInstructions.length > 500) throw new HttpError(400, 'pickup_instructions must be 500 characters or fewer');
+  const latitude = lat == null ? null : Number(lat);
+  const longitude = lng == null ? null : Number(lng);
+  if ((latitude != null && (!Number.isFinite(latitude) || latitude < -90 || latitude > 90))
+      || (longitude != null && (!Number.isFinite(longitude) || longitude < -180 || longitude > 180))) {
+    throw new HttpError(400, 'Pickup coordinates are invalid');
+  }
 
   const { rows } = await db.query(
-    `INSERT INTO pickups (user_id, pickup_type, scheduled_date, materials, load_photo_url)
-     VALUES ($1,'ONE_OFF',$2,$3,$4) RETURNING id, status`,
-    [req.user.id, date, materials, load_photo_url]
+    `INSERT INTO pickups (user_id, pickup_type, scheduled_date, materials, load_photo_url,
+                           pickup_address, pickup_instructions, pickup_lat, pickup_lng)
+     VALUES ($1,'ONE_OFF',$2,$3,$4,$5,$6,$7,$8) RETURNING id, status`,
+    [req.user.id, date, materials, photoReference, pickupAddress || null, pickupInstructions || null, latitude, longitude]
   );
   res.status(201).json({ pickup_id: rows[0].id, status: rows[0].status });
 }));

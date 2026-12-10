@@ -34,33 +34,59 @@ router.get('/profile', authenticate, ah(async (req, res) => {
 
 // Collector profile settings need a supported way to add or correct the signup phone.
 router.patch('/profile', authenticate, requireRole('HOUSEHOLD', 'ESTATE', 'COLLECTOR'), ah(async (req, res) => {
-  const { full_name, address, phone } = req.body;
-  if (req.user.role === 'COLLECTOR') {
-    const name = String(full_name || '').trim();
-    const normalizedPhone = String(phone || '').trim().replace(/[\s().-]/g, '');
-    if (name && (name.length < 2 || name.length > 120)) throw new HttpError(400, 'full_name must be between 2 and 120 characters');
-    if (!/^\+?\d{7,15}$/.test(normalizedPhone)) throw new HttpError(400, 'Enter a contact number with 7 to 15 digits, optionally starting with +');
-    const { rows } = await db.query(
-      `UPDATE users SET full_name=COALESCE(NULLIF($1,''),full_name),
-              address=COALESCE(NULLIF($2,''),address),
-              phone=$3,
-              phone_verified=CASE WHEN phone IS DISTINCT FROM $3 THEN false ELSE phone_verified END,
-              collector_registration_status=CASE WHEN phone IS DISTINCT FROM $3 THEN 'PENDING' ELSE collector_registration_status END,
-              collector_registration_reason=CASE WHEN phone IS DISTINCT FROM $3 THEN 'Contact number changed; Admin must review the updated contact details.' ELSE collector_registration_reason END,
-              collector_registration_reviewed_at=CASE WHEN phone IS DISTINCT FROM $3 THEN NULL ELSE collector_registration_reviewed_at END,
-              collector_registration_reviewed_by=CASE WHEN phone IS DISTINCT FROM $3 THEN NULL ELSE collector_registration_reviewed_by END
-        WHERE id=$4 RETURNING *`,
-      [name, String(address || '').trim(), normalizedPhone, req.user.id]
-    );
-    if (!rows[0]) throw new HttpError(404, 'Collector account not found');
-    res.json({ user: safeUser(rows[0], req.user.role) });
-    return;
+  const body = req.body || {};
+  const fields = [];
+  const values = [];
+  const addField = (column, value) => {
+    values.push(value);
+    fields.push(`${column}=$${values.length}`);
+  };
+
+  if (Object.prototype.hasOwnProperty.call(body, 'full_name')) {
+    const name = String(body.full_name || '').trim();
+    if (name.length < 2 || name.length > 120) throw new HttpError(400, 'Full name must be between 2 and 120 characters');
+    addField('full_name', name);
   }
-  if (!full_name || !address) throw new HttpError(400, 'full_name and address are required');
-  const { rows } = await db.query(
-    'UPDATE users SET full_name=$1, address=$2, phone=$3 WHERE id=$4 RETURNING *',
-    [full_name, address, phone || null, req.user.id]
-  );
+  if (Object.prototype.hasOwnProperty.call(body, 'address')) {
+    const address = String(body.address || '').trim();
+    if (address.length > 1000) throw new HttpError(400, 'Address must be 1000 characters or fewer');
+    addField('address', address);
+  }
+
+  let normalizedPhone;
+  const hasPhone = Object.prototype.hasOwnProperty.call(body, 'phone');
+  if (hasPhone) {
+    normalizedPhone = String(body.phone || '').trim().replace(/[\s().-]/g, '');
+    if (req.user.role === 'COLLECTOR' && !normalizedPhone) {
+      throw new HttpError(400, 'Collectors must keep a contact number on their account');
+    }
+    if (normalizedPhone && !/^\+?\d{7,15}$/.test(normalizedPhone)) {
+      throw new HttpError(400, 'Enter a contact number with 7 to 15 digits, optionally starting with +');
+    }
+    addField('phone', normalizedPhone || null);
+    const phoneParam = values.length;
+    fields.push(`phone_verified=CASE WHEN phone IS DISTINCT FROM $${phoneParam} THEN false ELSE phone_verified END`);
+    if (req.user.role === 'COLLECTOR') {
+      fields.push(`collector_registration_status=CASE WHEN phone IS DISTINCT FROM $${phoneParam} THEN 'PENDING' ELSE collector_registration_status END`);
+      fields.push(`collector_registration_reason=CASE WHEN phone IS DISTINCT FROM $${phoneParam} THEN 'Contact number changed; Admin must review the updated contact details.' ELSE collector_registration_reason END`);
+      fields.push(`collector_registration_reviewed_at=CASE WHEN phone IS DISTINCT FROM $${phoneParam} THEN NULL ELSE collector_registration_reviewed_at END`);
+      fields.push(`collector_registration_reviewed_by=CASE WHEN phone IS DISTINCT FROM $${phoneParam} THEN NULL ELSE collector_registration_reviewed_by END`);
+    }
+  }
+
+  if (!fields.length) throw new HttpError(400, 'Enter at least one profile detail to update');
+  values.push(req.user.id);
+  let rows;
+  try {
+    ({ rows } = await db.query(
+      `UPDATE users SET ${fields.join(', ')} WHERE id=$${values.length} RETURNING *`, values
+    ));
+  } catch (error) {
+    if (error.code === '22001') throw new HttpError(400, 'One of the profile details is too long. Shorten it and try again.');
+    if (error.code === '23505') throw new HttpError(409, 'These account details are already in use.');
+    throw error;
+  }
+  if (!rows[0]) throw new HttpError(404, 'User not found');
   res.json({ user: safeUser(rows[0], req.user.role) });
 }));
 

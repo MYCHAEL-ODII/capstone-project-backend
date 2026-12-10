@@ -65,12 +65,15 @@ router.patch('/profile', authenticate, requireRole('HOUSEHOLD', 'ESTATE', 'COLLE
     }
     addField('phone', normalizedPhone || null);
     const phoneParam = values.length;
-    fields.push(`phone_verified=CASE WHEN phone IS DISTINCT FROM $${phoneParam} THEN false ELSE phone_verified END`);
+    // This parameter is reused by several assignments below. Explicitly type it
+    // so PostgreSQL does not infer incompatible types for the same placeholder.
+    fields[fields.length - 1] = `phone=$${phoneParam}::varchar(20)`;
+    fields.push(`phone_verified=CASE WHEN phone IS DISTINCT FROM $${phoneParam}::varchar(20) THEN false ELSE phone_verified END`);
     if (req.user.role === 'COLLECTOR') {
-      fields.push(`collector_registration_status=CASE WHEN phone IS DISTINCT FROM $${phoneParam} THEN 'PENDING' ELSE collector_registration_status END`);
-      fields.push(`collector_registration_reason=CASE WHEN phone IS DISTINCT FROM $${phoneParam} THEN 'Contact number changed; Admin must review the updated contact details.' ELSE collector_registration_reason END`);
-      fields.push(`collector_registration_reviewed_at=CASE WHEN phone IS DISTINCT FROM $${phoneParam} THEN NULL ELSE collector_registration_reviewed_at END`);
-      fields.push(`collector_registration_reviewed_by=CASE WHEN phone IS DISTINCT FROM $${phoneParam} THEN NULL ELSE collector_registration_reviewed_by END`);
+      fields.push(`collector_registration_status=CASE WHEN phone IS DISTINCT FROM $${phoneParam}::varchar(20) THEN 'PENDING' ELSE collector_registration_status END`);
+      fields.push(`collector_registration_reason=CASE WHEN phone IS DISTINCT FROM $${phoneParam}::varchar(20) THEN 'Contact number changed; Admin must review the updated contact details.' ELSE collector_registration_reason END`);
+      fields.push(`collector_registration_reviewed_at=CASE WHEN phone IS DISTINCT FROM $${phoneParam}::varchar(20) THEN NULL ELSE collector_registration_reviewed_at END`);
+      fields.push(`collector_registration_reviewed_by=CASE WHEN phone IS DISTINCT FROM $${phoneParam}::varchar(20) THEN NULL ELSE collector_registration_reviewed_by END`);
     }
   }
 

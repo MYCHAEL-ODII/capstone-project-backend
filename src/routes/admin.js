@@ -73,12 +73,8 @@ router.patch('/users/:id/suspension', ah(async (req, res) => {
   } finally { client.release(); }
 }));
 
-// DELETE /admin/users/:id/purge - permanently remove a suspended disposable account.
+// DELETE /admin/users/:id/purge - permanently remove a non-Admin account and its owned records.
 router.delete('/users/:id/purge', ah(async (req, res) => {
-  const reason = String(req.body.reason || '').trim();
-  const confirmEmail = String(req.body.confirm_email || '').trim().toLowerCase();
-  if (reason.length < 5 || reason.length > 500) throw new HttpError(400, 'Provide a deletion reason between 5 and 500 characters');
-  if (!confirmEmail) throw new HttpError(400, 'Enter the account email to confirm permanent deletion');
   if (req.params.id === req.user.id) throw new HttpError(400, 'You cannot delete your own admin account');
 
   const client = await db.pool.connect();
@@ -88,14 +84,12 @@ router.delete('/users/:id/purge', ah(async (req, res) => {
   try {
     await client.query('BEGIN');
     const { rows } = await client.query(
-      `SELECT id, role, full_name, email, is_suspended, wallet_balance, avatar_path
+      `SELECT id, role, full_name, email, wallet_balance, avatar_path
          FROM users WHERE id=$1 FOR UPDATE`, [req.params.id]
     );
     account = rows[0];
     if (!account) throw new HttpError(404, 'Account not found');
     if (account.role === 'ADMIN') throw new HttpError(403, 'Admin accounts cannot be deleted here');
-    if (!account.is_suspended) throw new HttpError(409, 'Suspend the account before permanently deleting it');
-    if (account.email?.toLowerCase() !== confirmEmail) throw new HttpError(400, 'The confirmation email does not match this account');
     const { rows: ownedPickups } = await client.query(
       'SELECT id, collector_id, scale_photo_path FROM pickups WHERE user_id=$1 FOR UPDATE', [account.id]
     );
@@ -150,7 +144,7 @@ router.delete('/users/:id/purge', ah(async (req, res) => {
     await client.query('DELETE FROM collector_verification_history WHERE collector_user_id=$1', [account.id]);
     await client.query('DELETE FROM collector_profiles WHERE user_id=$1', [account.id]);
     await client.query('DELETE FROM users WHERE id=$1', [account.id]);
-    const auditReason = `Deleted ${account.full_name || 'account'} (${account.email}) and ${ownedPickupIds.length} owned pickup(s) with related test records. ${reason}`;
+    const auditReason = `Deleted ${account.full_name || 'account'} (${account.email || 'no email'}); removed ${ownedPickupIds.length} owned pickup(s), related disputes and wallet entries, and account profile/KYC data.`;
     await client.query(
       `INSERT INTO admin_action_history (admin_user_id, entity_type, target_id, action, reason)
        VALUES ($1,'USER',$2,'DELETE_USER',$3)`, [req.user.id, account.id, auditReason]
@@ -180,9 +174,6 @@ router.delete('/users/:id/purge', ah(async (req, res) => {
 
 // DELETE /admin/pickups/:id - soft-remove only a scheduled pickup that has not started.
 router.delete('/pickups/:id', ah(async (req, res) => {
-  const reason = String(req.body.reason || '').trim();
-  if (reason.length < 5 || reason.length > 500)
-    throw new HttpError(400, 'Provide a removal reason between 5 and 500 characters');
   const client = await db.pool.connect();
   try {
     await client.query('BEGIN');
@@ -193,13 +184,14 @@ router.delete('/pickups/:id', ah(async (req, res) => {
     if (!pickup) throw new HttpError(404, 'Pickup not found');
     if (pickup.admin_removed_at) throw new HttpError(409, 'Pickup has already been removed');
     if (pickup.status !== 'SCHEDULED') throw new HttpError(409, 'Only scheduled pickups that have not started can be removed');
+    const auditReason = 'Admin removed a scheduled pickup from the active schedule.';
     await client.query(
       'UPDATE pickups SET admin_removed_at=now(), admin_removed_by=$1, admin_removal_reason=$2 WHERE id=$3',
-      [req.user.id, reason, pickup.id]
+      [req.user.id, auditReason, pickup.id]
     );
     await client.query(
       `INSERT INTO admin_action_history (admin_user_id, entity_type, target_id, action, reason)
-       VALUES ($1,'PICKUP',$2,'REMOVE_PICKUP',$3)`, [req.user.id, pickup.id, reason]
+       VALUES ($1,'PICKUP',$2,'REMOVE_PICKUP',$3)`, [req.user.id, pickup.id, auditReason]
     );
     await client.query('COMMIT');
     res.json({ pickup_id: pickup.id, removed: true });
@@ -209,13 +201,8 @@ router.delete('/pickups/:id', ah(async (req, res) => {
   } finally { client.release(); }
 }));
 
-// POST /admin/pickups/:id/purge - permanently remove a selected test pickup and reverse its ledger entries.
+// POST /admin/pickups/:id/purge - permanently remove a pickup and reverse its ledger entries.
 router.post('/pickups/:id/purge', ah(async (req, res) => {
-  const reason = String(req.body.reason || '').trim();
-  const confirmation = String(req.body.confirmation || '');
-  if (reason.length < 5 || reason.length > 500) throw new HttpError(400, 'Provide a purge reason between 5 and 500 characters');
-  if (confirmation !== 'DELETE TEST PICKUP') throw new HttpError(400, 'Type DELETE TEST PICKUP to confirm permanent deletion');
-
   const client = await db.pool.connect();
   let scalePhotoPath = null;
   try {
@@ -248,7 +235,7 @@ router.post('/pickups/:id/purge', ah(async (req, res) => {
     await client.query(
       `INSERT INTO admin_action_history (admin_user_id, entity_type, target_id, action, reason)
        VALUES ($1,'PICKUP',$2,'PURGE_PICKUP',$3)`,
-      [req.user.id, pickup.id, `Permanently purged ${pickup.status} test pickup; net wallet credits reversed. ${reason}`]
+      [req.user.id, pickup.id, `Admin permanently deleted a ${pickup.status} pickup and its linked dispute/wallet records; net wallet credits were reversed.`]
     );
     await client.query('COMMIT');
   } catch (error) {
@@ -267,13 +254,8 @@ router.post('/pickups/:id/purge', ah(async (req, res) => {
   res.json({ pickup_id: req.params.id, deleted: true, storage_cleanup_complete: storageCleanupComplete });
 }));
 
-// DELETE /admin/disputes/:id/purge - remove a selected test dispute only; its pickup and wallet remain.
+// DELETE /admin/disputes/:id/purge - remove a dispute only; its pickup and wallet remain.
 router.delete('/disputes/:id/purge', ah(async (req, res) => {
-  const reason = String(req.body.reason || '').trim();
-  const confirmation = String(req.body.confirmation || '');
-  if (reason.length < 5 || reason.length > 500) throw new HttpError(400, 'Provide a deletion reason between 5 and 500 characters');
-  if (confirmation !== 'DELETE TEST DISPUTE') throw new HttpError(400, 'Type DELETE TEST DISPUTE to confirm deletion');
-
   const client = await db.pool.connect();
   try {
     await client.query('BEGIN');
@@ -286,7 +268,7 @@ router.delete('/disputes/:id/purge', ah(async (req, res) => {
     await client.query(
       `INSERT INTO admin_action_history (admin_user_id, entity_type, target_id, action, reason)
        VALUES ($1,'DISPUTE',$2,'PURGE_DISPUTE',$3)`,
-      [req.user.id, dispute.id, `Permanently deleted test dispute for pickup ${dispute.pickup_id} (${dispute.admin_resolution || 'PENDING'}). Pickup and wallet were retained. ${reason}`]
+      [req.user.id, dispute.id, `Admin deleted the ${dispute.admin_resolution || 'PENDING'} dispute for pickup ${dispute.pickup_id}; pickup and wallet were retained.`]
     );
     await client.query('COMMIT');
     res.json({ dispute_id: dispute.id, deleted: true, pickup_retained: true, wallet_retained: true });
@@ -532,25 +514,25 @@ router.get('/overview', ah(async (req, res) => {
 
 // GET /admin/pickups/history - platform pickup history for administration
 router.get('/pickups/history', ah(async (req, res) => {
-  const page = Math.max(1, Math.min(10000, Number.parseInt(req.query.page, 10) || 1));
-  const limit = 50;
-  const [history, count] = await Promise.all([
-    db.query(
-      `SELECT p.id AS pickup_id, p.scheduled_date, p.status, p.materials,
-              p.total_kg, p.total_payout, p.confirmation_status,
-              p.admin_removed_at, p.admin_removal_reason,
-              h.full_name AS household_name, h.email AS household_email,
-              c.full_name AS collector_name
-         FROM pickups p
-         JOIN users h ON h.id=p.user_id
-         LEFT JOIN users c ON c.id=p.collector_id
-        ORDER BY p.scheduled_date DESC
-        LIMIT $1 OFFSET $2`,
-      [limit, (page - 1) * limit]
-    ),
-    db.query('SELECT COUNT(*)::int AS total FROM pickups')
-  ]);
-  res.json({ history: history.rows, page, page_size: limit, total: count.rows[0].total });
+  const requestedPage = Math.max(1, Math.min(10000, Number.parseInt(req.query.page, 10) || 1));
+  const limit = 10;
+  const { rows: countRows } = await db.query('SELECT COUNT(*)::int AS total FROM pickups');
+  const total = countRows[0].total;
+  const page = Math.min(requestedPage, Math.max(1, Math.ceil(total / limit)));
+  const { rows } = await db.query(
+    `SELECT p.id AS pickup_id, p.scheduled_date, p.status, p.materials,
+            p.total_kg, p.total_payout, p.confirmation_status,
+            p.admin_removed_at, p.admin_removal_reason,
+            h.full_name AS household_name, h.email AS household_email,
+            c.full_name AS collector_name
+       FROM pickups p
+       JOIN users h ON h.id=p.user_id
+       LEFT JOIN users c ON c.id=p.collector_id
+      ORDER BY p.scheduled_date DESC, p.id DESC
+      LIMIT $1 OFFSET $2`,
+    [limit, (page - 1) * limit]
+  );
+  res.json({ history: rows, page, page_size: limit, total });
 }));
 
 function listDisputes() {

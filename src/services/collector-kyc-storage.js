@@ -37,12 +37,23 @@ async function storageRequest(url, options) {
   let response;
   try {
     response = await fetch(url, { ...options, headers: { ...headers, ...(options.headers || {}) } });
-  } catch {
-    throw new HttpError(503, 'Collector document storage is unavailable');
+  } catch (error) {
+    const code = error?.cause?.code;
+    console.error('[collector-kyc-storage] Could not reach Supabase Storage', code ? { code } : {});
+    throw new HttpError(503, 'Cannot reach Supabase Storage. Check the backend SUPABASE_URL and Render network connection.');
   }
   if (!response.ok) {
     console.error('[collector-kyc-storage] Supabase Storage request failed', { status: response.status });
-    throw new HttpError(503, 'Collector document storage is unavailable');
+    if (response.status === 401 || response.status === 403) {
+      throw new HttpError(503, 'Supabase Storage rejected the backend service key. Check Render SUPABASE_URL and the server-only Supabase secret/service-role key.');
+    }
+    if (response.status === 404) {
+      throw new HttpError(503, 'The private collector-kyc bucket was not found. Apply 20261208_collector_kyc_uploads.sql in Supabase.');
+    }
+    if (response.status === 413) {
+      throw new HttpError(413, 'This file is too large for private KYC storage. The limit is 5 MB per file.');
+    }
+    throw new HttpError(503, `Supabase Storage rejected the KYC upload (HTTP ${response.status}). Check the backend service key and private bucket settings.`);
   }
   const text = await response.text();
   if (!text) return {};

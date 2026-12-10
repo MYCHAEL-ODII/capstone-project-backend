@@ -7,7 +7,7 @@ const EXTENSIONS = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'web
 
 function settings() {
   const baseUrl = String(process.env.SUPABASE_URL || '').replace(/\/$/, '');
-  const apiKey = process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const apiKey = process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SERVICE_KEY;
   if (!baseUrl || !apiKey) throw new HttpError(503, 'Pickup photo storage is not configured');
   try {
     const parsed = new URL(baseUrl);

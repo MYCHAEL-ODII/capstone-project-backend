@@ -19,7 +19,7 @@ function normalizeContactNumber(value, label) {
 
 function collectorReviewSchemaError(error) {
   if (['42703', '42P01'].includes(error?.code)) {
-    return new HttpError(503, 'Collector review setup is incomplete. Apply the collector KYC storage, verification history, badge sequence, and two-stage review SQL migrations, then retry.');
+    return new HttpError(503, 'Collector review setup is incomplete. Apply 20261208_collector_kyc_uploads.sql, 20261208_collector_verification_history.sql, 20261208_collector_badge_sequence.sql, 20261209_collector_two_stage_review.sql, 20261210_collector_profile_security.sql, and 20261210_collector_vehicle_colors.sql, then retry.');
   }
   return error;
 }

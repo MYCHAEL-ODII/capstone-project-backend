@@ -280,7 +280,7 @@ router.delete('/disputes/:id/purge', ah(async (req, res) => {
 
 function verificationSchemaError(error, action) {
   if (['42703', '42P01'].includes(error?.code)) {
-    return new HttpError(503, `Collector ${action} is unavailable because its database setup is incomplete. Apply the collector KYC, badge-sequence, verification-history, and two-stage-review migrations, then retry.`);
+    return new HttpError(503, `Collector ${action} is unavailable because its database setup is incomplete. Apply the collector migrations 20261208_collector_kyc_uploads.sql, 20261208_collector_verification_history.sql, 20261208_collector_badge_sequence.sql, 20261209_collector_two_stage_review.sql, 20261210_collector_profile_security.sql, and 20261210_collector_vehicle_colors.sql, then retry.`);
   }
   return error;
 }

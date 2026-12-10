@@ -10,7 +10,7 @@ const EXTENSIONS = {
 
 function settings() {
   const baseUrl = String(process.env.SUPABASE_URL || '').replace(/\/$/, '');
-  const apiKey = process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const apiKey = process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SERVICE_KEY;
   const bucket = process.env.SUPABASE_PROFILE_BUCKET || 'profile-avatars';
   if (!baseUrl || !apiKey) {
     throw new HttpError(503, 'Profile image storage is not configured');

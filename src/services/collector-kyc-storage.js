@@ -13,8 +13,8 @@ const BUCKET = 'collector-kyc';
 
 function settings() {
   const baseUrl = String(process.env.SUPABASE_URL || '').replace(/\/$/, '');
-  const apiKey = process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!baseUrl || !apiKey) throw new HttpError(503, 'Collector document storage is not configured');
+  const apiKey = process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SERVICE_KEY;
+  if (!baseUrl || !apiKey) throw new HttpError(503, 'Collector document storage is not configured. Set SUPABASE_URL and a Supabase service key in the backend environment.');
   try {
     const parsed = new URL(baseUrl);
     if (!['https:', 'http:'].includes(parsed.protocol)) throw new Error('invalid scheme');

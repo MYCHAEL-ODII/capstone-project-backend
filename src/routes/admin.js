@@ -317,7 +317,7 @@ router.get('/collectors/pending', ah(async (req, res) => {
               c.kyc_review_reason,
               c.kyc_revision, c.nin_number, c.id_doc_type, c.id_doc_url,
               c.live_selfie_url, c.vehicle_plate_number, c.vehicle_photo_path,
-              c.vehicle_make_model,
+              c.vehicle_make_model, c.vehicle_color, c.plate_color,
               c.guarantor_name, c.guarantor_phone, c.guarantor_relationship
        FROM users u LEFT JOIN collector_profiles c ON c.user_id = u.id
        WHERE u.role='COLLECTOR' AND (

@@ -33,7 +33,7 @@ router.get('/collectors/profile', ah(async (req, res) => {
             u.collector_registration_status,
             u.collector_registration_reason, c.kyc_status, c.kyc_review_status,
             c.kyc_review_reason, c.badge_id, c.kyc_revision, c.nin_number,
-            c.id_doc_type, c.vehicle_make_model, c.vehicle_plate_number,
+            c.id_doc_type, c.vehicle_make_model, c.vehicle_color, c.plate_color, c.vehicle_plate_number,
             c.vehicle_photo_path, c.guarantor_name, c.guarantor_phone,
             c.guarantor_relationship
        FROM users u LEFT JOIN collector_profiles c ON c.user_id=u.id
@@ -64,6 +64,8 @@ router.get('/collectors/profile', ah(async (req, res) => {
     nin_last_four: collector.nin_number ? String(collector.nin_number).slice(-4) : null,
     id_doc_type: collector.id_doc_type || null,
     vehicle_make_model: collector.vehicle_make_model || null,
+    vehicle_color: collector.vehicle_color || null,
+    plate_color: collector.plate_color || null,
     vehicle_plate_number: collector.vehicle_plate_number || null,
     vehicle_photo_url,
     guarantor_name: collector.guarantor_name || null,
@@ -154,6 +156,9 @@ router.post('/collectors/kyc', ah(async (req, res) => {
   if (plate.length < 2 || plate.length > 20) throw new HttpError(400, 'vehicle_plate_number must be between 2 and 20 characters');
   const vehicleMakeModel = String(b.vehicle_make_model).trim();
   if (vehicleMakeModel.length < 2 || vehicleMakeModel.length > 120) throw new HttpError(400, 'Vehicle make and model must be between 2 and 120 characters');
+  const vehicleColor = String(b.vehicle_color || '').trim();
+  const plateColor = String(b.plate_color || '').trim();
+  if (vehicleColor.length > 60 || plateColor.length > 60) throw new HttpError(400, 'Vehicle and plate colors must be 60 characters or fewer');
   const ninNumber = String(b.nin_number).trim();
   if (!/^\d{11}$/.test(ninNumber)) throw new HttpError(400, 'Enter the NIN as exactly 11 digits, without spaces or symbols');
   if (!['NIN', 'VOTER_CARD', 'DRIVERS_LICENSE', 'INTERNATIONAL_PASSPORT'].includes(b.id_doc_type)) {
@@ -169,13 +174,14 @@ router.post('/collectors/kyc', ah(async (req, res) => {
   try { await db.query(
     `INSERT INTO collector_profiles (user_id, kyc_status, kyc_review_status, kyc_review_reason, kyc_revision,
         nin_number, id_doc_type, id_doc_url, live_selfie_url, vehicle_make_model,
-        vehicle_plate_number, vehicle_photo_path, guarantor_name, guarantor_phone, guarantor_relationship)
-     VALUES ($1,'PENDING','PENDING',NULL,1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+        vehicle_plate_number, vehicle_photo_path, guarantor_name, guarantor_phone, guarantor_relationship,
+        vehicle_color, plate_color)
+     VALUES ($1,'PENDING','PENDING',NULL,1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
      ON CONFLICT (user_id) DO UPDATE SET kyc_status='PENDING', kyc_review_status='PENDING', kyc_review_reason=NULL,
         kyc_revision=collector_profiles.kyc_revision+1, nin_number=$2, id_doc_type=$3, id_doc_url=$4,
         live_selfie_url=$5, vehicle_make_model=$6, vehicle_plate_number=$7, vehicle_photo_path=$8,
-        guarantor_name=$9, guarantor_phone=$10, guarantor_relationship=$11`,
-    [req.user.id, ninNumber, b.id_doc_type, b.id_doc_path, b.live_selfie_path, vehicleMakeModel, plate, b.vehicle_photo_path, guarantorName, guarantorPhone, guarantorRelationship]
+        guarantor_name=$9, guarantor_phone=$10, guarantor_relationship=$11, vehicle_color=$12, plate_color=$13`,
+    [req.user.id, ninNumber, b.id_doc_type, b.id_doc_path, b.live_selfie_path, vehicleMakeModel, plate, b.vehicle_photo_path, guarantorName, guarantorPhone, guarantorRelationship, vehicleColor || null, plateColor || null]
   ); } catch (error) { throw collectorReviewSchemaError(error); }
   res.status(201).json({ kyc_status: 'PENDING' });
 }));

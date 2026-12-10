@@ -100,4 +100,17 @@ async function createSignedUrl(objectPath) {
   return `${baseUrl}/storage/v1/${signedPath.replace(/^\/+/, '')}`;
 }
 
-module.exports = { MAX_FILE_BYTES, upload, ownedPath, createSignedUrl };
+async function remove(objectPaths) {
+  const paths = [...new Set((objectPaths || []).filter((path) => typeof path === 'string' && path.length <= 200))];
+  if (!paths.length) return;
+  const { baseUrl } = settings();
+  for (let offset = 0; offset < paths.length; offset += 1000) {
+    await storageRequest(`${baseUrl}/storage/v1/object/${BUCKET}`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prefixes: paths.slice(offset, offset + 1000) })
+    });
+  }
+}
+
+module.exports = { MAX_FILE_BYTES, upload, ownedPath, createSignedUrl, remove };

@@ -4,6 +4,7 @@ const { MATERIALS, CURRENCY, formatNaira, HttpError, ah } = require('../utils');
 const { authenticate, requireRole } = require('../middleware/auth');
 const collectorKycStorage = require('../services/collector-kyc-storage');
 const pickupEvidenceStorage = require('../services/pickup-evidence-storage');
+const profileStorage = require('../services/profile-storage');
 
 router.use(authenticate, requireRole('ADMIN'));
 
@@ -30,6 +31,7 @@ router.get('/moderation/history', ah(async (req, res) => {
        JOIN users a ON a.id=h.admin_user_id
        LEFT JOIN users u ON h.entity_type='USER' AND u.id=h.target_id
        LEFT JOIN pickups p ON h.entity_type='PICKUP' AND p.id=h.target_id
+       LEFT JOIN disputes d ON h.entity_type='DISPUTE' AND d.id=h.target_id
       ORDER BY h.created_at DESC LIMIT $1`, [limit]
   );
   res.json({ history: rows });
@@ -71,6 +73,111 @@ router.patch('/users/:id/suspension', ah(async (req, res) => {
   } finally { client.release(); }
 }));
 
+// DELETE /admin/users/:id/purge - permanently remove a suspended disposable account.
+router.delete('/users/:id/purge', ah(async (req, res) => {
+  const reason = String(req.body.reason || '').trim();
+  const confirmEmail = String(req.body.confirm_email || '').trim().toLowerCase();
+  if (reason.length < 5 || reason.length > 500) throw new HttpError(400, 'Provide a deletion reason between 5 and 500 characters');
+  if (!confirmEmail) throw new HttpError(400, 'Enter the account email to confirm permanent deletion');
+  if (req.params.id === req.user.id) throw new HttpError(400, 'You cannot delete your own admin account');
+
+  const client = await db.pool.connect();
+  let account;
+  let kycFiles = [];
+  let scaleFiles = [];
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query(
+      `SELECT id, role, full_name, email, is_suspended, wallet_balance, avatar_path
+         FROM users WHERE id=$1 FOR UPDATE`, [req.params.id]
+    );
+    account = rows[0];
+    if (!account) throw new HttpError(404, 'Account not found');
+    if (account.role === 'ADMIN') throw new HttpError(403, 'Admin accounts cannot be deleted here');
+    if (!account.is_suspended) throw new HttpError(409, 'Suspend the account before permanently deleting it');
+    if (account.email?.toLowerCase() !== confirmEmail) throw new HttpError(400, 'The confirmation email does not match this account');
+    const { rows: ownedPickups } = await client.query(
+      'SELECT id, collector_id, scale_photo_path FROM pickups WHERE user_id=$1 FOR UPDATE', [account.id]
+    );
+    const ownedPickupIds = ownedPickups.map((pickup) => pickup.id);
+    for (const pickup of ownedPickups) {
+      if (pickup.collector_id && pickupEvidenceStorage.ownedPath(pickup.collector_id, pickup.id, pickup.scale_photo_path)) {
+        scaleFiles.push(pickup.scale_photo_path);
+      }
+    }
+    const { rows: unrelatedLedger } = await client.query(
+      `SELECT 1 FROM wallet_transactions wt
+        WHERE wt.user_id=$1 AND wt.pickup_id IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM pickups p WHERE p.id=wt.pickup_id AND p.user_id=$1)
+        LIMIT 1`, [account.id]
+    );
+    if (unrelatedLedger.length) throw new HttpError(409, 'This account has a wallet entry linked to another user’s pickup. Resolve that ledger entry before deleting the account');
+
+    if (ownedPickupIds.length) {
+      const { rows: otherWallets } = await client.query(
+        `SELECT user_id, COALESCE(SUM(amount),0)::bigint AS net_amount
+           FROM wallet_transactions
+          WHERE pickup_id=ANY($1::uuid[]) AND user_id<>$2
+          GROUP BY user_id`, [ownedPickupIds, account.id]
+      );
+      for (const entry of otherWallets) {
+        const { rows: walletRows } = await client.query('SELECT wallet_balance FROM users WHERE id=$1 FOR UPDATE', [entry.user_id]);
+        if (!walletRows[0]) throw new HttpError(409, 'A wallet owner for this account’s pickup is missing; review the ledger manually');
+        const nextBalance = Number(walletRows[0].wallet_balance || 0) - Number(entry.net_amount || 0);
+        if (nextBalance < 0) throw new HttpError(409, 'Removing this account’s pickups would make another wallet negative; resolve the ledger first');
+        await client.query('UPDATE users SET wallet_balance=$1 WHERE id=$2', [nextBalance, entry.user_id]);
+      }
+      await client.query('DELETE FROM disputes WHERE pickup_id=ANY($1::uuid[])', [ownedPickupIds]);
+      await client.query('DELETE FROM wallet_transactions WHERE pickup_id=ANY($1::uuid[]) OR user_id=$2', [ownedPickupIds, account.id]);
+      await client.query('DELETE FROM pickups WHERE user_id=$1', [account.id]);
+    } else {
+      await client.query('DELETE FROM wallet_transactions WHERE user_id=$1', [account.id]);
+    }
+
+    const { rows: profiles } = await client.query(
+      `SELECT id_doc_url, live_selfie_url, vehicle_photo_path FROM collector_profiles WHERE user_id=$1`, [account.id]
+    );
+    for (const profile of profiles) {
+      if (collectorKycStorage.ownedPath(account.id, 'id-document', profile.id_doc_url)) kycFiles.push(profile.id_doc_url);
+      if (collectorKycStorage.ownedPath(account.id, 'selfie', profile.live_selfie_url)) kycFiles.push(profile.live_selfie_url);
+      if (collectorKycStorage.ownedPath(account.id, 'vehicle', profile.vehicle_photo_path)) kycFiles.push(profile.vehicle_photo_path);
+    }
+    await client.query('UPDATE pickups SET collector_id=NULL WHERE collector_id=$1', [account.id]);
+    await client.query('DELETE FROM notifications WHERE user_id=$1', [account.id]);
+    await client.query('DELETE FROM email_change_requests WHERE user_id=$1', [account.id]);
+    await client.query('DELETE FROM password_reset_tokens WHERE user_id=$1', [account.id]);
+    await client.query('DELETE FROM collector_registration_history WHERE collector_user_id=$1', [account.id]);
+    await client.query('DELETE FROM collector_verification_history WHERE collector_user_id=$1', [account.id]);
+    await client.query('DELETE FROM collector_profiles WHERE user_id=$1', [account.id]);
+    await client.query('DELETE FROM users WHERE id=$1', [account.id]);
+    const auditReason = `Deleted ${account.full_name || 'account'} (${account.email}) and ${ownedPickupIds.length} owned pickup(s) with related test records. ${reason}`;
+    await client.query(
+      `INSERT INTO admin_action_history (admin_user_id, entity_type, target_id, action, reason)
+       VALUES ($1,'USER',$2,'DELETE_USER',$3)`, [req.user.id, account.id, auditReason]
+    );
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally { client.release(); }
+
+  let storageCleanupComplete = true;
+  const cleanup = [];
+  if (account?.avatar_path) {
+    const filename = account.avatar_path.startsWith(`${account.id}/`) ? account.avatar_path.slice(account.id.length + 1) : '';
+    if (/^[0-9a-f-]{36}\.(jpg|png|webp)$/i.test(filename)) cleanup.push(profileStorage.remove(account.avatar_path));
+    else storageCleanupComplete = false;
+  }
+  if (kycFiles.length) cleanup.push(collectorKycStorage.remove(kycFiles));
+  if (scaleFiles.length) cleanup.push(pickupEvidenceStorage.remove(scaleFiles));
+  const cleanupResults = await Promise.allSettled(cleanup);
+  if (cleanupResults.some((result) => result.status === 'rejected')) {
+    storageCleanupComplete = false;
+    console.error('[admin/users/purge] Account was deleted but one or more private files could not be removed');
+  }
+  res.json({ user_id: account.id, deleted: true, storage_cleanup_complete: storageCleanupComplete });
+}));
+
 // DELETE /admin/pickups/:id - soft-remove only a scheduled pickup that has not started.
 router.delete('/pickups/:id', ah(async (req, res) => {
   const reason = String(req.body.reason || '').trim();
@@ -96,6 +203,93 @@ router.delete('/pickups/:id', ah(async (req, res) => {
     );
     await client.query('COMMIT');
     res.json({ pickup_id: pickup.id, removed: true });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally { client.release(); }
+}));
+
+// POST /admin/pickups/:id/purge - permanently remove a selected test pickup and reverse its ledger entries.
+router.post('/pickups/:id/purge', ah(async (req, res) => {
+  const reason = String(req.body.reason || '').trim();
+  const confirmation = String(req.body.confirmation || '');
+  if (reason.length < 5 || reason.length > 500) throw new HttpError(400, 'Provide a purge reason between 5 and 500 characters');
+  if (confirmation !== 'DELETE TEST PICKUP') throw new HttpError(400, 'Type DELETE TEST PICKUP to confirm permanent deletion');
+
+  const client = await db.pool.connect();
+  let scalePhotoPath = null;
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query(
+      'SELECT id, user_id, collector_id, status, total_payout, scale_photo_path FROM pickups WHERE id=$1 FOR UPDATE', [req.params.id]
+    );
+    const pickup = rows[0];
+    if (!pickup) throw new HttpError(404, 'Pickup not found');
+    scalePhotoPath = pickupEvidenceStorage.ownedPath(pickup.collector_id, pickup.id, pickup.scale_photo_path)
+      ? pickup.scale_photo_path : null;
+
+    const { rows: ledger } = await client.query(
+      `SELECT user_id, COALESCE(SUM(amount),0)::bigint AS net_amount
+         FROM wallet_transactions WHERE pickup_id=$1 GROUP BY user_id`, [pickup.id]
+    );
+    if (['COMPLETED', 'DISPUTED'].includes(pickup.status) && Number(pickup.total_payout || 0) > 0 && !ledger.length) {
+      throw new HttpError(409, 'This completed pickup has no linked wallet ledger row, so its payout cannot be reversed safely');
+    }
+    for (const entry of ledger) {
+      const { rows: walletRows } = await client.query('SELECT wallet_balance FROM users WHERE id=$1 FOR UPDATE', [entry.user_id]);
+      if (!walletRows[0]) throw new HttpError(409, 'A wallet owner for this pickup no longer exists; review the ledger manually');
+      const nextBalance = Number(walletRows[0].wallet_balance || 0) - Number(entry.net_amount || 0);
+      if (nextBalance < 0) throw new HttpError(409, 'The wallet balance is below this pickup’s net credit. The pickup cannot be purged safely');
+      await client.query('UPDATE users SET wallet_balance=$1 WHERE id=$2', [nextBalance, entry.user_id]);
+    }
+    await client.query('DELETE FROM disputes WHERE pickup_id=$1', [pickup.id]);
+    await client.query('DELETE FROM wallet_transactions WHERE pickup_id=$1', [pickup.id]);
+    await client.query('DELETE FROM pickups WHERE id=$1', [pickup.id]);
+    await client.query(
+      `INSERT INTO admin_action_history (admin_user_id, entity_type, target_id, action, reason)
+       VALUES ($1,'PICKUP',$2,'PURGE_PICKUP',$3)`,
+      [req.user.id, pickup.id, `Permanently purged ${pickup.status} test pickup; net wallet credits reversed. ${reason}`]
+    );
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally { client.release(); }
+
+  let storageCleanupComplete = true;
+  if (scalePhotoPath) {
+    try { await pickupEvidenceStorage.remove([scalePhotoPath]); }
+    catch (error) {
+      storageCleanupComplete = false;
+      console.error('[admin/pickups/purge] Pickup deleted but private scale photo cleanup failed');
+    }
+  }
+  res.json({ pickup_id: req.params.id, deleted: true, storage_cleanup_complete: storageCleanupComplete });
+}));
+
+// DELETE /admin/disputes/:id/purge - remove a selected test dispute only; its pickup and wallet remain.
+router.delete('/disputes/:id/purge', ah(async (req, res) => {
+  const reason = String(req.body.reason || '').trim();
+  const confirmation = String(req.body.confirmation || '');
+  if (reason.length < 5 || reason.length > 500) throw new HttpError(400, 'Provide a deletion reason between 5 and 500 characters');
+  if (confirmation !== 'DELETE TEST DISPUTE') throw new HttpError(400, 'Type DELETE TEST DISPUTE to confirm deletion');
+
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query(
+      'SELECT id, pickup_id, admin_resolution FROM disputes WHERE id=$1 FOR UPDATE', [req.params.id]
+    );
+    const dispute = rows[0];
+    if (!dispute) throw new HttpError(404, 'Dispute not found');
+    await client.query('DELETE FROM disputes WHERE id=$1', [dispute.id]);
+    await client.query(
+      `INSERT INTO admin_action_history (admin_user_id, entity_type, target_id, action, reason)
+       VALUES ($1,'DISPUTE',$2,'PURGE_DISPUTE',$3)`,
+      [req.user.id, dispute.id, `Permanently deleted test dispute for pickup ${dispute.pickup_id} (${dispute.admin_resolution || 'PENDING'}). Pickup and wallet were retained. ${reason}`]
+    );
+    await client.query('COMMIT');
+    res.json({ dispute_id: dispute.id, deleted: true, pickup_retained: true, wallet_retained: true });
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;

@@ -35,7 +35,44 @@ function publicUser(user, activeRole = user.role) {
 }
 
 function issueToken(user, activeRole = user.role) {
+  if (!process.env.JWT_SECRET) throw new HttpError(503, 'Sign-in is not configured on the backend.');
   return jwt.sign({ id: user.id, role: activeRole }, process.env.JWT_SECRET, { expiresIn: '7d' });
+}
+
+function assertJwtConfigured() {
+  if (!process.env.JWT_SECRET) throw new HttpError(503, 'Sign-in is not configured on the backend.');
+}
+
+function googleDatabaseError(error, operation) {
+  console.error('[auth/google] Account database operation failed', {
+    operation,
+    code: error?.code || 'unknown',
+    constraint: error?.constraint || undefined
+  });
+  if (error?.code === '23505') return new HttpError(409, 'This Google account or email is already linked to another account. Sign in with the linked account or contact support.');
+  if (error?.code === '22001') return new HttpError(400, 'The Google account returned a name or email that is too long for this account.');
+  if (['42703', '42P01'].includes(error?.code)) return new HttpError(503, 'Google sign-in database setup is incomplete. Apply the latest backend migrations, then retry.');
+  if (error?.code === '23502') return new HttpError(503, 'Google sign-in database defaults are incomplete. Apply the latest backend migrations, then retry.');
+  return error;
+}
+
+async function findGoogleAccount(googleAccount) {
+  const { rows } = await db.query(
+    `SELECT * FROM users
+      WHERE google_id=$1 OR lower(email)=lower($2)
+      ORDER BY (google_id=$1) DESC
+      LIMIT 2`, [googleAccount.sub, googleAccount.email]
+  );
+  const googleMatch = rows.find((row) => row.google_id === googleAccount.sub);
+  const emailMatches = rows.filter((row) => row.email?.toLowerCase() === googleAccount.email.toLowerCase());
+  if (emailMatches.length > 1 || (googleMatch && emailMatches.some((row) => row.id !== googleMatch.id))) {
+    throw new HttpError(409, 'This Google email is linked to conflicting accounts. Contact support to resolve the account before signing in.');
+  }
+  const emailMatch = emailMatches[0];
+  if (emailMatch?.google_id && emailMatch.google_id !== googleAccount.sub) {
+    throw new HttpError(409, 'This email is already linked to a different Google account. Sign in with that Google account.');
+  }
+  return googleMatch || emailMatch || null;
 }
 
 async function addSharedHomeRole(user, requestedRole) {
@@ -87,6 +124,7 @@ const validEmail = (email) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 const normalizePhone = (value) => String(value || '').trim().replace(/[\s().-]/g, '') || null;
 
 async function verifyGoogle(idToken) {
+  if (!process.env.GOOGLE_CLIENT_ID) throw new HttpError(503, 'Google sign-in is not configured on the backend.');
   // Local Postman shortcut; never allow it to impersonate an account in production.
   if (idToken.startsWith('dev:')) {
     if (process.env.NODE_ENV === 'production' || process.env.ALLOW_DEV_LOGIN !== 'true') {
@@ -99,8 +137,10 @@ async function verifyGoogle(idToken) {
   try {
     const ticket = await googleClient.verifyIdToken({ idToken, audience: process.env.GOOGLE_CLIENT_ID });
     const p = ticket.getPayload();
+    if (!p?.sub || !p.email || !p.email_verified) throw new HttpError(401, 'Google did not provide a verified email for this account');
     return { sub: p.sub, email: p.email.toLowerCase(), name: p.name };
   } catch (error) {
+    if (error instanceof HttpError) throw error;
     const reason = String(error?.message || 'Google token verification failed')
       .replace(/\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[redacted token]')
       .slice(0, 240);
@@ -115,42 +155,77 @@ async function verifyGoogle(idToken) {
 
 // POST /auth/google  (Public)
 router.post('/google', ah(async (req, res) => {
-  const { id_token, role } = req.body;
-  if (!id_token) throw new HttpError(400, 'id_token is required');
+  const { id_token, role } = req.body || {};
+  if (typeof id_token !== 'string' || !id_token.trim()) throw new HttpError(400, 'A valid Google id_token is required');
+  assertJwtConfigured();
   const g = await verifyGoogle(id_token);
+  if (g.email.length > 254 || g.sub.length > 120 || String(g.name || '').length > 120) {
+    throw new HttpError(400, 'The Google account name or email is longer than this account can store.');
+  }
+  const fullName = String(g.name || g.email.split('@')[0]).trim();
 
-  let { rows } = await db.query('SELECT * FROM users WHERE google_id=$1 OR email=$2', [g.sub, g.email]);
-  let user = rows[0];
-  let isNew = false;
   const requestedRole = String(role || '').trim().toUpperCase();
-
-  if (user?.role === 'ADMIN') throw new HttpError(403, 'Admin accounts must sign in through the admin portal');
-  if (user?.is_suspended) throw new HttpError(403, 'Account suspended. Contact support.');
   if (requestedRole && !SELF_SERVICE_ROLES.includes(requestedRole)) {
     throw new HttpError(400, 'role must be HOUSEHOLD, ESTATE or COLLECTOR');
   }
 
+  let user;
+  try { user = await findGoogleAccount(g); }
+  catch (error) {
+    if (error instanceof HttpError) throw error;
+    throw googleDatabaseError(error, 'find account');
+  }
+
+  let isNew = false;
+  let isNewRole = false;
   if (!user) {
     if (!requestedRole)
       throw new HttpError(400, 'role must be HOUSEHOLD, ESTATE or COLLECTOR');
     try {
-      ({ rows } = await db.query(
+      const { rows } = await db.query(
         `INSERT INTO users (role, account_roles, full_name, email, google_id, collector_registration_status)
-         VALUES ($1, ARRAY[$1]::text[], $2,$3,$4, CASE WHEN $1='COLLECTOR' THEN 'PENDING' ELSE 'APPROVED' END) RETURNING *`,
-        [requestedRole, g.name, g.email, g.sub]
-      ));
-    } catch (error) { throw collectorReviewSchemaError(error); }
-    user = rows[0];
-    isNew = true;
-  } else {
+         VALUES ($1::varchar(20), ARRAY[$1::text]::text[], $2,$3,$4,
+                 CASE WHEN $1::text='COLLECTOR' THEN 'PENDING' ELSE 'APPROVED' END) RETURNING *`,
+        [requestedRole, fullName, g.email, g.sub]
+      );
+      user = rows[0];
+      isNew = true;
+    } catch (error) {
+      if (error.code !== '23505') throw googleDatabaseError(error, 'create account');
+      // A concurrent first sign-in may have created the same Google account.
+      try { user = await findGoogleAccount(g); }
+      catch (lookupError) {
+        if (lookupError instanceof HttpError) throw lookupError;
+        throw googleDatabaseError(lookupError, 'recover account creation');
+      }
+      if (!user) throw googleDatabaseError(error, 'create account');
+    }
+  }
+
+  if (user.role === 'ADMIN') throw new HttpError(403, 'Admin accounts must sign in through the admin portal');
+  if (user.is_suspended) throw new HttpError(403, 'Account suspended. Contact support.');
+
+  if (!isNew) {
     if (requestedRole) {
-      const result = await addSharedHomeRole(user, requestedRole);
-      user = result.user;
-      user.is_new_role = result.isNewRole;
+      try {
+        const result = await addSharedHomeRole(user, requestedRole);
+        user = result.user;
+        isNewRole = result.isNewRole;
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        throw googleDatabaseError(error, 'select account role');
+      }
     }
     if (!user.google_id) {
-      const linked = await db.query('UPDATE users SET google_id=$1 WHERE id=$2 RETURNING *', [g.sub, user.id]);
-      user = linked.rows[0];
+      try {
+        const linked = await db.query('UPDATE users SET google_id=$1 WHERE id=$2 AND google_id IS NULL RETURNING *', [g.sub, user.id]);
+        if (linked.rows[0]) user = linked.rows[0];
+        else user = await findGoogleAccount(g);
+        if (!user) throw new HttpError(409, 'This account changed while Google sign-in was in progress. Try again.');
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        throw googleDatabaseError(error, 'link Google account');
+      }
     }
   }
 
@@ -159,12 +234,13 @@ router.post('/google', ah(async (req, res) => {
     token: issueToken(user, activeRole),
     user: publicUser(user, activeRole),
     is_new_user: isNew,
-    is_new_role: Boolean(user.is_new_role)
+    is_new_role: isNewRole
   });
 }));
 
 // POST /auth/signup (Public) - email/password registration
 router.post('/signup', ah(async (req, res) => {
+  assertJwtConfigured();
   const fullName = String(req.body.full_name || '').trim();
   const email = String(req.body.email || '').trim().toLowerCase();
   const phone = normalizePhone(req.body.phone);
@@ -204,7 +280,8 @@ router.post('/signup', ah(async (req, res) => {
   try {
     ({ rows } = await db.query(
       `INSERT INTO users (role, account_roles, full_name, email, phone, password_hash, collector_registration_status)
-       VALUES ($1, ARRAY[$1]::text[],$2,$3,$4,$5, CASE WHEN $1='COLLECTOR' THEN 'PENDING' ELSE 'APPROVED' END) RETURNING *`,
+       VALUES ($1::varchar(20), ARRAY[$1::text]::text[],$2,$3,$4,$5,
+               CASE WHEN $1::text='COLLECTOR' THEN 'PENDING' ELSE 'APPROVED' END) RETURNING *`,
       [role, fullName, email, phone, passwordHash]
     ));
   } catch (error) {
@@ -218,6 +295,7 @@ router.post('/signup', ah(async (req, res) => {
 
 // POST /auth/login (Public) - email or phone plus password
 router.post('/login', ah(async (req, res) => {
+  assertJwtConfigured();
   const identifier = String(req.body.email || req.body.identity || '').trim();
   const password = String(req.body.password || '');
   const expectedRole = String(req.body.expected_role || '').trim().toUpperCase();
@@ -250,12 +328,16 @@ router.post('/login', ah(async (req, res) => {
 }));
 
 // POST /auth/password/reset-request (Public) - sends a short-lived link for non-admin accounts.
-router.post('/email/change-request', authenticate, requireRole('COLLECTOR'), ah(async (req, res) => {
+router.post('/email/change-request', authenticate, requireRole(...SELF_SERVICE_ROLES), ah(async (req, res) => {
   const email = String(req.body.email || '').trim().toLowerCase();
   if (email.length > 254 || !validEmail(email)) throw new HttpError(400, 'Enter a valid email address');
-  const { rows: currentRows } = await db.query('SELECT email FROM users WHERE id=$1 AND role=\'COLLECTOR\'', [req.user.id]);
-  if (!currentRows[0]) throw new HttpError(404, 'Collector account not found');
-  if (currentRows[0].email?.toLowerCase() === email) throw new HttpError(400, 'This is already your account email');
+  const { rows: currentRows } = await db.query('SELECT email, role, account_roles FROM users WHERE id=$1', [req.user.id]);
+  const current = currentRows[0];
+  const allowedRoles = Array.isArray(current?.account_roles) && current.account_roles.length
+    ? current.account_roles
+    : [current?.role];
+  if (!current || !allowedRoles.includes(req.user.role)) throw new HttpError(404, 'Account not found');
+  if (current.email?.toLowerCase() === email) throw new HttpError(400, 'This is already your account email');
   const { rows: conflict } = await db.query('SELECT 1 FROM users WHERE lower(email)=$1 LIMIT 1', [email]);
   if (conflict[0]) throw new HttpError(409, 'That email address is already in use');
   passwordResetEmail.assertConfigured();
@@ -287,25 +369,36 @@ router.post('/email/change-confirm', ah(async (req, res) => {
   try {
     await client.query('BEGIN');
     const { rows } = await client.query(
-      `SELECT r.id, r.user_id, r.new_email
+      `SELECT r.id, r.user_id, r.new_email, u.role
          FROM email_change_requests r JOIN users u ON u.id=r.user_id
-        WHERE r.token_hash=$1 AND r.confirmed_at IS NULL AND r.expires_at>now() AND u.role='COLLECTOR'
+        WHERE r.token_hash=$1 AND r.confirmed_at IS NULL AND r.expires_at>now()
+          AND u.role IN ('HOUSEHOLD','ESTATE','COLLECTOR')
         FOR UPDATE OF r,u`, [hashOneTimeToken(token)]
     );
     const request = rows[0];
     if (!request) throw new HttpError(400, 'This email confirmation link is invalid or expired. Request a new one.');
     const { rows: conflicts } = await client.query('SELECT 1 FROM users WHERE lower(email)=lower($1) AND id<>$2 LIMIT 1', [request.new_email, request.user_id]);
     if (conflicts[0]) throw new HttpError(409, 'That email address is already in use');
-    await client.query(
-      `UPDATE users SET email=$1, collector_registration_status='PENDING',
-              collector_registration_reason='Email changed; review the updated collector contact details.',
-              collector_registration_reviewed_at=NULL, collector_registration_reviewed_by=NULL
-        WHERE id=$2`, [request.new_email, request.user_id]
-    );
+    if (request.role === 'COLLECTOR') {
+      await client.query(
+        `UPDATE users SET email=$1, collector_registration_status='PENDING',
+                collector_registration_reason='Email changed; review the updated collector contact details.',
+                collector_registration_reviewed_at=NULL, collector_registration_reviewed_by=NULL
+          WHERE id=$2`, [request.new_email, request.user_id]
+      );
+    } else {
+      await client.query('UPDATE users SET email=$1 WHERE id=$2', [request.new_email, request.user_id]);
+    }
     await client.query('UPDATE email_change_requests SET confirmed_at=now() WHERE id=$1', [request.id]);
     await client.query('DELETE FROM email_change_requests WHERE user_id=$1 AND id<>$2', [request.user_id, request.id]);
     await client.query('COMMIT');
-    res.json({ email_changed: true, email: request.new_email, registration_status: 'PENDING' });
+    res.json({
+      email_changed: true,
+      email: request.new_email,
+      role: request.role,
+      contact_review_required: request.role === 'COLLECTOR',
+      ...(request.role === 'COLLECTOR' ? { registration_status: 'PENDING' } : {})
+    });
   } catch (error) {
     await client.query('ROLLBACK');
     if (error.code === '23505') throw new HttpError(409, 'That email address is already in use');
@@ -383,6 +476,7 @@ router.post('/password/reset', ah(async (req, res) => {
 
 // POST /auth/admin/login (Public) - dedicated administrator sign-in
 router.post('/admin/login', ah(async (req, res) => {
+  assertJwtConfigured();
   const identifier = String(req.body.email || req.body.identity || '').trim();
   const password = String(req.body.password || '');
   if (!identifier || !password) throw new HttpError(400, 'Email/phone and password are required');

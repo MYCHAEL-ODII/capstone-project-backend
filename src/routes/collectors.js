@@ -29,24 +29,47 @@ router.get('/collectors/profile', ah(async (req, res) => {
   let rows;
   try {
     ({ rows } = await db.query(
-    `SELECT u.phone, u.phone_verified, u.collector_registration_status,
+    `SELECT u.phone, u.phone_verified, u.email, u.full_name, u.address,
+            u.collector_registration_status,
             u.collector_registration_reason, c.kyc_status, c.kyc_review_status,
-            c.kyc_review_reason, c.badge_id
+            c.kyc_review_reason, c.badge_id, c.kyc_revision, c.nin_number,
+            c.id_doc_type, c.vehicle_make_model, c.vehicle_plate_number,
+            c.vehicle_photo_path, c.guarantor_name, c.guarantor_phone,
+            c.guarantor_relationship
        FROM users u LEFT JOIN collector_profiles c ON c.user_id=u.id
       WHERE u.id=$1`,
     [req.user.id]
     ));
   } catch (error) { throw collectorReviewSchemaError(error); }
   if (!rows[0]) throw new HttpError(404, 'Collector account not found');
+  const collector = rows[0];
+  let vehicle_photo_url = null;
+  if (collector.vehicle_photo_path && collectorKycStorage.ownedPath(req.user.id, 'vehicle', collector.vehicle_photo_path)) {
+    try { vehicle_photo_url = await collectorKycStorage.createSignedUrl(collector.vehicle_photo_path); }
+    catch (error) { console.warn('[collectors/profile] Could not sign vehicle photo', { status: error.status || 503 }); }
+  }
   res.json({
-    has_phone: Boolean(rows[0].phone),
-    phone_verified: Boolean(rows[0].phone_verified),
-    registration_status: rows[0].collector_registration_status || 'APPROVED',
-    registration_reason: rows[0].collector_registration_reason || null,
-    kyc_status: rows[0].kyc_status || 'NOT_SUBMITTED',
-    kyc_review_status: rows[0].kyc_review_status || rows[0].kyc_status || 'NOT_SUBMITTED',
-    kyc_review_reason: rows[0].kyc_review_reason || null,
-    badge_id: rows[0].badge_id || null
+    full_name: collector.full_name,
+    email: collector.email,
+    address: collector.address,
+    phone: collector.phone,
+    has_phone: Boolean(collector.phone),
+    phone_verified: Boolean(collector.phone_verified),
+    registration_status: collector.collector_registration_status || 'APPROVED',
+    registration_reason: collector.collector_registration_reason || null,
+    kyc_status: collector.kyc_status || 'NOT_SUBMITTED',
+    kyc_review_status: collector.kyc_review_status || collector.kyc_status || 'NOT_SUBMITTED',
+    kyc_review_reason: collector.kyc_review_reason || null,
+    kyc_revision: collector.kyc_revision || 0,
+    nin_last_four: collector.nin_number ? String(collector.nin_number).slice(-4) : null,
+    id_doc_type: collector.id_doc_type || null,
+    vehicle_make_model: collector.vehicle_make_model || null,
+    vehicle_plate_number: collector.vehicle_plate_number || null,
+    vehicle_photo_url,
+    guarantor_name: collector.guarantor_name || null,
+    guarantor_phone: collector.guarantor_phone || null,
+    guarantor_relationship: collector.guarantor_relationship || null,
+    badge_id: collector.badge_id || null
   });
 }));
 
@@ -115,10 +138,11 @@ router.post('/collectors/kyc', ah(async (req, res) => {
   if (!account) throw new HttpError(404, 'Collector account not found');
   if (account.collector_registration_status !== 'APPROVED') throw new HttpError(403, 'Your account must pass the initial Admin review before KYC submission');
   if (!account.phone) throw new HttpError(400, 'Add a contact number to your account before submitting collector KYC');
-  if (['PENDING', 'APPROVED'].includes(account.kyc_review_status)) {
-    throw new HttpError(409, account.kyc_review_status === 'PENDING' ? 'Your KYC is already waiting for Admin review' : 'Your KYC has already been approved');
+  if (account.kyc_review_status === 'PENDING') {
+    throw new HttpError(409, 'Your KYC is already waiting for Admin review');
   }
   const required = ['nin_number', 'id_doc_type', 'id_doc_path', 'live_selfie_path', 'vehicle_plate_number', 'vehicle_photo_path', 'guarantor_name', 'guarantor_phone', 'guarantor_relationship'];
+  required.push('vehicle_make_model');
   const missing = required.filter((k) => !b[k]);
   if (missing.length) throw new HttpError(400, `Missing fields: ${missing.join(', ')}`);
   if (!collectorKycStorage.ownedPath(req.user.id, 'id-document', b.id_doc_path)
@@ -128,6 +152,8 @@ router.post('/collectors/kyc', ah(async (req, res) => {
   }
   const plate = String(b.vehicle_plate_number).trim().toUpperCase();
   if (plate.length < 2 || plate.length > 20) throw new HttpError(400, 'vehicle_plate_number must be between 2 and 20 characters');
+  const vehicleMakeModel = String(b.vehicle_make_model).trim();
+  if (vehicleMakeModel.length < 2 || vehicleMakeModel.length > 120) throw new HttpError(400, 'Vehicle make and model must be between 2 and 120 characters');
   const ninNumber = String(b.nin_number).trim();
   if (!/^\d{11}$/.test(ninNumber)) throw new HttpError(400, 'Enter the NIN as exactly 11 digits, without spaces or symbols');
   if (!['NIN', 'VOTER_CARD', 'DRIVERS_LICENSE', 'INTERNATIONAL_PASSPORT'].includes(b.id_doc_type)) {
@@ -141,13 +167,15 @@ router.post('/collectors/kyc', ah(async (req, res) => {
   if (guarantorRelationship.length < 2 || guarantorRelationship.length > 80) throw new HttpError(400, 'Relationship must be between 2 and 80 characters');
 
   try { await db.query(
-    `INSERT INTO collector_profiles (user_id, kyc_status, kyc_review_status, kyc_review_reason, nin_number, id_doc_type, id_doc_url, live_selfie_url,
+    `INSERT INTO collector_profiles (user_id, kyc_status, kyc_review_status, kyc_review_reason, kyc_revision,
+        nin_number, id_doc_type, id_doc_url, live_selfie_url, vehicle_make_model,
         vehicle_plate_number, vehicle_photo_path, guarantor_name, guarantor_phone, guarantor_relationship)
-     VALUES ($1,'PENDING','PENDING',NULL,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+     VALUES ($1,'PENDING','PENDING',NULL,1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
      ON CONFLICT (user_id) DO UPDATE SET kyc_status='PENDING', kyc_review_status='PENDING', kyc_review_reason=NULL,
-        nin_number=$2, id_doc_type=$3, id_doc_url=$4, live_selfie_url=$5, vehicle_plate_number=$6,
-        vehicle_photo_path=$7, guarantor_name=$8, guarantor_phone=$9, guarantor_relationship=$10`,
-    [req.user.id, ninNumber, b.id_doc_type, b.id_doc_path, b.live_selfie_path, plate, b.vehicle_photo_path, guarantorName, guarantorPhone, guarantorRelationship]
+        kyc_revision=collector_profiles.kyc_revision+1, nin_number=$2, id_doc_type=$3, id_doc_url=$4,
+        live_selfie_url=$5, vehicle_make_model=$6, vehicle_plate_number=$7, vehicle_photo_path=$8,
+        guarantor_name=$9, guarantor_phone=$10, guarantor_relationship=$11`,
+    [req.user.id, ninNumber, b.id_doc_type, b.id_doc_path, b.live_selfie_path, vehicleMakeModel, plate, b.vehicle_photo_path, guarantorName, guarantorPhone, guarantorRelationship]
   ); } catch (error) { throw collectorReviewSchemaError(error); }
   res.status(201).json({ kyc_status: 'PENDING' });
 }));

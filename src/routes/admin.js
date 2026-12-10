@@ -139,8 +139,9 @@ router.get('/collectors/pending', ah(async (req, res) => {
               COALESCE(c.kyc_review_status, c.kyc_status, 'NOT_SUBMITTED') AS kyc_status,
               COALESCE(c.kyc_review_status, c.kyc_status, 'NOT_SUBMITTED') AS kyc_review_status,
               c.kyc_review_reason,
-              c.nin_number, c.id_doc_type, c.id_doc_url,
+              c.kyc_revision, c.nin_number, c.id_doc_type, c.id_doc_url,
               c.live_selfie_url, c.vehicle_plate_number, c.vehicle_photo_path,
+              c.vehicle_make_model,
               c.guarantor_name, c.guarantor_phone, c.guarantor_relationship
        FROM users u LEFT JOIN collector_profiles c ON c.user_id = u.id
        WHERE u.role='COLLECTOR' AND (
@@ -234,14 +235,14 @@ router.get('/collectors/history', ah(async (req, res) => {
       `SELECT * FROM (
          SELECT h.id::text AS id, h.collector_user_id AS collector_id, u.full_name, u.email,
                 h.action, h.badge_id, h.reviewed_at, a.full_name AS reviewed_by,
-                h.reason, 'KYC'::text AS stage
+                h.reason, h.kyc_revision, 'KYC'::text AS stage
            FROM public.collector_verification_history h
            JOIN users u ON u.id=h.collector_user_id
            LEFT JOIN users a ON a.id=h.admin_user_id
          UNION ALL
          SELECT h.id::text AS id, h.collector_user_id AS collector_id, u.full_name, u.email,
                 h.action, NULL::text AS badge_id, h.reviewed_at, a.full_name AS reviewed_by,
-                h.reason, 'REGISTRATION'::text AS stage
+                h.reason, NULL::integer AS kyc_revision, 'REGISTRATION'::text AS stage
            FROM public.collector_registration_history h
            JOIN users u ON u.id=h.collector_user_id
            LEFT JOIN users a ON a.id=h.admin_user_id
@@ -269,7 +270,7 @@ router.patch('/collectors/:id/verify', ah(async (req, res) => {
   let application;
   if (action === 'APPROVE') {
     const { rows } = await db.query(
-      `SELECT id_doc_url, live_selfie_url, vehicle_photo_path FROM collector_profiles
+        `SELECT id_doc_url, live_selfie_url, vehicle_photo_path, kyc_revision FROM collector_profiles
         WHERE user_id=$1 AND kyc_review_status='PENDING'`, [req.params.id]
     );
     application = rows[0];
@@ -294,22 +295,22 @@ router.patch('/collectors/:id/verify', ah(async (req, res) => {
                 verified_at=now(), badge_id=COALESCE(badge_id,'RC-'||lpad(nextval('public.badge_seq')::text,3,'0'))
           WHERE user_id=$1 AND kyc_review_status='PENDING'
             AND id_doc_url=$2 AND live_selfie_url=$3 AND vehicle_photo_path=$4
-          RETURNING kyc_status, kyc_review_status, badge_id`,
+          RETURNING kyc_status, kyc_review_status, kyc_revision, badge_id`,
         [req.params.id, application.id_doc_url, application.live_selfie_url, application.vehicle_photo_path]
       ));
     } else {
       ({ rows } = await client.query(
         `UPDATE collector_profiles SET kyc_status=$1, kyc_review_status=$2, kyc_review_reason=$3
-          WHERE user_id=$4 AND kyc_review_status='PENDING' RETURNING kyc_status, kyc_review_status, badge_id`,
+          WHERE user_id=$4 AND kyc_review_status='PENDING' RETURNING kyc_status, kyc_review_status, kyc_revision, badge_id`,
         [legacyStatus, reviewStatus, reason, req.params.id]
       ));
     }
     if (!rows[0]) throw new HttpError(409, 'This KYC application is no longer awaiting review. Refresh the queue.');
     await client.query(
       `INSERT INTO public.collector_verification_history
-         (collector_user_id, admin_user_id, action, badge_id, reason)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [req.params.id, req.user.id, reviewStatus, rows[0].badge_id, reason || null]
+         (collector_user_id, admin_user_id, action, badge_id, reason, kyc_revision)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [req.params.id, req.user.id, reviewStatus, rows[0].badge_id, reason || null, rows[0].kyc_revision]
     );
     const message = action === 'APPROVE'
       ? `Your collector KYC was approved${rows[0].badge_id ? ` · badge ${rows[0].badge_id}` : ''}.`

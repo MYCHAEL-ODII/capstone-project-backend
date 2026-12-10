@@ -43,7 +43,12 @@ router.patch('/profile', authenticate, requireRole('HOUSEHOLD', 'ESTATE', 'COLLE
     const { rows } = await db.query(
       `UPDATE users SET full_name=COALESCE(NULLIF($1,''),full_name),
               address=COALESCE(NULLIF($2,''),address),
-              phone=$3, phone_verified=CASE WHEN phone IS DISTINCT FROM $3 THEN false ELSE phone_verified END
+              phone=$3,
+              phone_verified=CASE WHEN phone IS DISTINCT FROM $3 THEN false ELSE phone_verified END,
+              collector_registration_status=CASE WHEN phone IS DISTINCT FROM $3 THEN 'PENDING' ELSE collector_registration_status END,
+              collector_registration_reason=CASE WHEN phone IS DISTINCT FROM $3 THEN 'Contact number changed; Admin must review the updated contact details.' ELSE collector_registration_reason END,
+              collector_registration_reviewed_at=CASE WHEN phone IS DISTINCT FROM $3 THEN NULL ELSE collector_registration_reviewed_at END,
+              collector_registration_reviewed_by=CASE WHEN phone IS DISTINCT FROM $3 THEN NULL ELSE collector_registration_reviewed_by END
         WHERE id=$4 RETURNING *`,
       [name, String(address || '').trim(), normalizedPhone, req.user.id]
     );

@@ -5,7 +5,7 @@ const { promisify } = require('util');
 const { OAuth2Client } = require('google-auth-library');
 const db = require('../db');
 const { HttpError, ah } = require('../utils');
-const { authenticate } = require('../middleware/auth');
+const { authenticate, requireRole } = require('../middleware/auth');
 const passwordResetEmail = require('../services/password-reset-email');
 
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
@@ -77,6 +77,10 @@ async function verifyPassword(password, storedHash) {
   } catch {
     return false;
   }
+}
+
+function hashOneTimeToken(token) {
+  return crypto.createHash('sha256').update(token).digest('hex');
 }
 
 const validEmail = (email) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
@@ -243,6 +247,70 @@ router.post('/login', ah(async (req, res) => {
     is_new_user: false,
     is_new_role: isNewRole
   });
+}));
+
+// POST /auth/password/reset-request (Public) - sends a short-lived link for non-admin accounts.
+router.post('/email/change-request', authenticate, requireRole('COLLECTOR'), ah(async (req, res) => {
+  const email = String(req.body.email || '').trim().toLowerCase();
+  if (email.length > 254 || !validEmail(email)) throw new HttpError(400, 'Enter a valid email address');
+  const { rows: currentRows } = await db.query('SELECT email FROM users WHERE id=$1 AND role=\'COLLECTOR\'', [req.user.id]);
+  if (!currentRows[0]) throw new HttpError(404, 'Collector account not found');
+  if (currentRows[0].email?.toLowerCase() === email) throw new HttpError(400, 'This is already your account email');
+  const { rows: conflict } = await db.query('SELECT 1 FROM users WHERE lower(email)=$1 LIMIT 1', [email]);
+  if (conflict[0]) throw new HttpError(409, 'That email address is already in use');
+  passwordResetEmail.assertConfigured();
+
+  const { rows: recent } = await db.query(
+    `SELECT 1 FROM email_change_requests WHERE user_id=$1 AND created_at > now() - interval '60 seconds' LIMIT 1`, [req.user.id]
+  );
+  if (recent[0]) throw new HttpError(429, 'Wait one minute before requesting another email confirmation');
+  const token = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = hashOneTimeToken(token);
+  await db.query('DELETE FROM email_change_requests WHERE user_id=$1', [req.user.id]);
+  await db.query(
+    `INSERT INTO email_change_requests (user_id, new_email, token_hash, expires_at)
+     VALUES ($1,$2,$3,now() + interval '30 minutes')`, [req.user.id, email, tokenHash]
+  );
+  try { await passwordResetEmail.sendEmailChange(email, token); }
+  catch (error) {
+    await db.query('DELETE FROM email_change_requests WHERE user_id=$1 AND token_hash=$2', [req.user.id, tokenHash]);
+    throw error;
+  }
+  res.status(202).json({ message: 'Check the new email address for a confirmation link. Your account email changes only after confirmation.' });
+}));
+
+// POST /auth/email/change-confirm (Public) - consume one-time ownership confirmation.
+router.post('/email/change-confirm', ah(async (req, res) => {
+  const token = String(req.body.token || '');
+  if (!/^[A-Za-z0-9_-]{40,60}$/.test(token)) throw new HttpError(400, 'This email confirmation link is invalid or expired. Request a new one.');
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query(
+      `SELECT r.id, r.user_id, r.new_email
+         FROM email_change_requests r JOIN users u ON u.id=r.user_id
+        WHERE r.token_hash=$1 AND r.confirmed_at IS NULL AND r.expires_at>now() AND u.role='COLLECTOR'
+        FOR UPDATE OF r,u`, [hashOneTimeToken(token)]
+    );
+    const request = rows[0];
+    if (!request) throw new HttpError(400, 'This email confirmation link is invalid or expired. Request a new one.');
+    const { rows: conflicts } = await client.query('SELECT 1 FROM users WHERE lower(email)=lower($1) AND id<>$2 LIMIT 1', [request.new_email, request.user_id]);
+    if (conflicts[0]) throw new HttpError(409, 'That email address is already in use');
+    await client.query(
+      `UPDATE users SET email=$1, collector_registration_status='PENDING',
+              collector_registration_reason='Email changed; review the updated collector contact details.',
+              collector_registration_reviewed_at=NULL, collector_registration_reviewed_by=NULL
+        WHERE id=$2`, [request.new_email, request.user_id]
+    );
+    await client.query('UPDATE email_change_requests SET confirmed_at=now() WHERE id=$1', [request.id]);
+    await client.query('DELETE FROM email_change_requests WHERE user_id=$1 AND id<>$2', [request.user_id, request.id]);
+    await client.query('COMMIT');
+    res.json({ email_changed: true, email: request.new_email, registration_status: 'PENDING' });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    if (error.code === '23505') throw new HttpError(409, 'That email address is already in use');
+    throw error;
+  } finally { client.release(); }
 }));
 
 // POST /auth/password/reset-request (Public) - sends a short-lived link for non-admin accounts.
